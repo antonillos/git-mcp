@@ -48,14 +48,41 @@ def unique(pairs):
     return dict(pairs)
 
 
-def opencode(text, binary, roots):
+def parse_opencode(text):
     # Mask comments without moving offsets or touching quoted strings.
     strings = r'"(?:\\.|[^"\\])*"'
     clean = re.sub(strings + r'|//[^\n]*|/\*.*?\*/',
                    lambda m: m[0] if m[0].startswith('"') else ' ' * len(m[0]), text, flags=re.S)
     clean = re.sub(strings + r'|,(?=\s*[}\]])',
                    lambda m: ' ' if m[0] == ',' else m[0], clean)
-    data = json.loads(clean, object_pairs_hook=unique)
+    return clean, json.loads(clean, object_pairs_hook=unique)
+
+
+def select_opencode(config):
+    files = [config / name for name in ("opencode.json", "opencode.jsonc")]
+    existing = [path for path in files if path.exists()]
+    if len(existing) < 2:
+        return (existing or files)[0]
+    owners = []
+    for path in existing:
+        if path.is_symlink():
+            raise ValueError("Refusing symlinked configuration")
+        text = path.read_text()
+        if not text.strip():
+            continue
+        _, data = parse_opencode(text)
+        mcp = data.get("mcp", {})
+        if NAME in mcp or NAME in mcp.get("servers", {}):
+            owners.append(path)
+    if len(owners) > 1:
+        raise ValueError("Duplicate git-mcp registrations. Keep the entry in one OpenCode file.")
+    return (owners or files)[0]
+
+
+def opencode(text, binary, roots):
+    clean, data = parse_opencode(text if text.strip() else "{}")
+    if not text.strip():
+        text = "{}"
     mcp = data.get("mcp", {})
     keys = ["mcp", "servers", NAME]
     if "servers" not in mcp and (NAME in mcp or any(isinstance(v, dict) and "type" in v for v in mcp.values())):
@@ -99,14 +126,11 @@ def register(binary, *paths):
             raise ValueError("Expected a directory")
         roots.append(str(root))
     config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode"
-    files = [config / name for name in ("opencode.json", "opencode.jsonc")]
-    existing = [path for path in files if path.exists()]
-    if len(existing) > 1:
-        raise ValueError("Ambiguous OpenCode configuration")
+    selected = select_opencode(config)
     plans = []
     for path, merge, default in (
         (Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml", codex, ""),
-        ((existing or files)[0], opencode, "{}"),
+        (selected, opencode, "{}"),
     ):
         if path.is_symlink():
             raise ValueError("Refusing symlinked configuration")
@@ -129,4 +153,7 @@ def register(binary, *paths):
 
 
 if __name__ == "__main__":
-    register(*sys.argv[1:])
+    try:
+        register(*sys.argv[1:])
+    except (ValueError, OSError) as error:
+        sys.exit(f"Registration failed: {error}")

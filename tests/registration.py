@@ -7,6 +7,42 @@ import unittest
 
 
 class Registration(unittest.TestCase):
+    def test_duplicate_registration_preserves_both_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            config = Path(tmp) / "opencode"
+            config.mkdir()
+            files = [config / name for name in ("opencode.json", "opencode.jsonc")]
+            content = '{"mcp":{"servers":{"git-mcp":{"type":"local","command":["/bin/git-mcp"]}}}}'
+            for path in files:
+                path.write_text(content)
+            result = subprocess.run(["python3", "register.py", "/bin/git-mcp", tmp],
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Duplicate git-mcp", result.stderr)
+            self.assertFalse((Path(tmp) / "config.toml").exists())
+            for path in files:
+                self.assertEqual(path.read_text(), content)
+
+    def test_coexisting_files(self):
+        for owner in ("opencode.json", "opencode.jsonc", None):
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as tmp:
+                env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+                config = Path(tmp) / "opencode"
+                config.mkdir()
+                expected = owner or "opencode.json"
+                for name in ("opencode.json", "opencode.jsonc"):
+                    content = '{"mcp":{"servers":{"git-mcp":{"type":"local","command":["/bin/git-mcp"]}}}}' if name == owner else '{}'
+                    (config / name).write_text(content)
+                for _ in range(2):
+                    subprocess.run(["python3", "register.py", "/bin/git-mcp", tmp],
+                                   env=env, check=True)
+                for path in config.iterdir():
+                    if path.name == expected:
+                        self.assertEqual(path.read_text().count("--root"), 1)
+                    else:
+                        self.assertEqual(path.read_text(), "{}")
+
     def test_preserve_delimiters_in_existing_roots(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)

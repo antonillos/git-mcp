@@ -21,6 +21,10 @@ Use `--no-build` to reuse a release binary or
 `--force` to back up and replace a modified skill. See `./install.sh --help`
 for directory overrides.
 
+When both OpenCode files exist, the installer updates the file containing
+`git-mcp`. New registrations use `opencode.json` when both files exist.
+If both declare `git-mcp`, keep a single registration before retrying.
+
 By default the installer trusts this checkout. Repeat `--root /absolute/path`
 to select specific directories instead. Restart both clients after installation.
 The read-only `repo_root_plan` tool accepts an absolute directory and returns
