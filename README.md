@@ -1,12 +1,21 @@
-# git-mcp
+<p align="center">
+  <img src="logo.svg" width="128" height="128" alt="Git MCP branch mark">
+</p>
+<h1 align="center">git-mcp</h1>
 
-A local MCP server, read-only by default, for trusted Git checkouts on macOS and Linux.
-It speaks MCP over stdio and runs a fixed set of Git commands. No OpenCode
-service, remote hosting API or credentials are required for inspection.
+**Inspect a checkout, review a diff and check staged changes from Codex or OpenCode.**
 
-## Build and launch
+Git MCP runs locally over stdio on macOS and Linux. Inspection works offline.
+Enable writes for selected directories to stage changes, sign commits and
+push a verified commit to GitHub over SSH.
 
-Use stable Rust with edition 2024 support and a recent Git on PATH.
+[Install](#install) · [Codex](#codex) · [OpenCode](#opencode) · [Tools](#tools) · [Write access](#optional-delivery-tools)
+
+## Install
+
+You need a recent Git on PATH, stable Rust with edition 2024 support and
+Python 3.11 or later. Run the installer from this checkout, then restart
+your clients. To launch the server directly, use the second command.
 
 ```sh
 ./install.sh
@@ -31,6 +40,8 @@ The read-only `repo_root_plan` tool accepts an absolute directory and returns
 installer arguments for review. Obtain explicit approval, then run those
 arguments from this trusted checkout. The installer resolves symlinks before
 persisting roots. An authorized parent includes all nested repositories.
+
+## Client configuration
 
 For manual registration, use one server entry with the absolute binary path.
 Replace the example paths with existing directories.
@@ -78,7 +89,16 @@ access. Restart the client after editing its configuration.
 
 ## Tools
 
-All three repository tools require the absolute checkout top level as `directory`.
+| Read-only tool | Purpose |
+| --- | --- |
+| `repo_inspect` | Check the branch, HEAD, status and optional diff stats. |
+| `repo_diff` | Compare tracked files and request a patch or summary. |
+| `git_diff_check` | Find whitespace errors and leftover conflict markers. |
+| `repo_root_plan` | Preview how to register another directory. |
+
+### Inspect a checkout
+
+Pass the absolute checkout or worktree root as `directory` for Git operations.
 A configured parent grants access to all trusted checkouts beneath it.
 A linked worktree may share Git metadata outside that directory.
 
@@ -91,6 +111,8 @@ HEAD (null before the first commit), optional resolved base and status counts.
 A tracked path can be staged and unstaged but counts once in changed.
 Conflicts and individual untracked files count separately. Summary adds
 staged and unstaged shortstats. Base resolution does not change those views.
+
+### Compare changes
 
 ```json
 {"directory":"/absolute/checkout","mode":"base","base":"main","paths":["src"],"format":"patch","max_bytes":8192}
@@ -109,12 +131,16 @@ bytes are replaced in diffs. Narrow paths for incomplete output. Metadata
 must be UTF-8 and fit 4 MiB. Each Git process has a 15 second timeout.
 Multiple commands do not form an atomic snapshot.
 
+### Check a diff
+
 Use `git_diff_check` for whitespace errors and leftover conflict markers.
 Pass `directory`, optional literal `paths`, and `mode` set to `unstaged`
 (default) or `staged`. The same `max_bytes` cap applies to raw Git output,
 including source lines that are discarded. The result contains `clean`,
 `truncated` and `diagnostics` with Git-formatted `path`, one-based `line`
 and `message`. Narrow paths if truncated, even if diagnostics is empty.
+
+### Results and errors
 
 The `detached` flag is true only for detached HEAD. A new branch without
 commits has a null HEAD and `detached: false`. In `repo_diff`, base mode
@@ -144,8 +170,8 @@ later, can use delivery tools. Removing a worktree requires no configuration
 cleanup. Sibling directories remain read-only. Only grant this scope if you
 trust every current and future repository in it.
 
-The write directory must exist and resolve strictly below a configured
-read root. Equal, parent and unrelated paths are rejected. Symlinks are
+The write directory must exist and resolve to or below a configured
+read root. Parent and unrelated paths are rejected. Symlinks are
 resolved before checking containment. Each call still takes the absolute
 checkout top level as `directory`. A linked worktree shares Git metadata
 with its main repository.

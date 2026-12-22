@@ -63,7 +63,15 @@ impl Client {
                 .spawn()
                 .unwrap(),
         );
-        c.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+        let init = c.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+        let icon = &init["result"]["serverInfo"]["icons"][0];
+        assert_eq!(icon["mimeType"], "image/svg+xml");
+        assert!(
+            icon["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/svg+xml;base64,")
+        );
         writeln!(
             c.0.stdin.as_mut().unwrap(),
             "{}",
@@ -341,7 +349,13 @@ fn worktree_scope() {
             assert_eq!(c.ok("git_stage", args)["ok"], true);
         }
     }
-    for invalid in [dir, dir.parent().unwrap(), Path::new(".")] {
+    let mut root_scope = Client::scoped(dir, false, Some(dir));
+    let sibling = dir.join("trees-other");
+    assert_eq!(
+        root_scope.ok("git_stage", json!({"directory":sibling,"paths":["a"]}))["ok"],
+        true
+    );
+    for invalid in [dir.parent().unwrap(), Path::new(".")] {
         let out = Command::new(env!("CARGO_BIN_EXE_git-mcp"))
             .arg("--root")
             .arg(dir)

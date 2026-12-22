@@ -17,7 +17,7 @@ struct Args {
     /// Trusted checkout or parent directory. Repeat for additional roots.
     #[arg(long, required = true)]
     root: Vec<PathBuf>,
-    /// Allow exact roots only, or all checkouts under a strict subdirectory of a root.
+    /// Allow exact roots only, or all checkouts at or below a configured root.
     #[arg(long, value_name = "DIRECTORY", num_args = 0..=1, default_missing_value = "__exact_roots__", action = clap::ArgAction::Append)]
     allow_write: Vec<PathBuf>,
 }
@@ -308,7 +308,16 @@ impl Server {
 #[tool_handler(router = self.router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        use base64::prelude::*;
+
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let icon = BASE64_STANDARD.encode(include_bytes!("../mcp-icon.svg"));
+        info.server_info.icons = Some(vec![
+            rmcp::model::Icon::new(format!("data:image/svg+xml;base64,{icon}"))
+                .with_mime_type("image/svg+xml")
+                .with_sizes(vec!["any".into()]),
+        ]);
+        info
     }
 }
 

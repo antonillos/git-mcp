@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Git MCP</title>
+  <rect width="128" height="128" rx="30" fill="#102B38"/>
+  <g fill="none" stroke="#52E2BF" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M66 23a41 41 0 1 0 39 41H74" stroke-width="14"/>
+    <path d="M72 64c15 0 22-10 22-24" stroke-width="10"/>
+    <circle cx="91" cy="31" r="9" stroke-width="8"/>
+    <circle cx="60" cy="64" r="8" stroke-width="7"/>
+  </g>
+</svg>

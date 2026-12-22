@@ -33,7 +33,7 @@ while (( $# )); do
     --no-build) build=false ;;
     -h|--help)
       printf 'Register git-mcp in Codex and OpenCode and install their shared skill. Repeat --root /absolute/path to add roots. Default: this checkout.\n'
-      printf 'Usage: ./install.sh [--no-build] [--force] [--allow-write [DIRECTORY]]\nAllow exact roots or a subtree strictly inside a root.\nBuild and install the current checkout. --no-build reuses target/release.\n--force backs up and replaces a differing active skill.\nOverrides: PREFIX, BIN_DIR, SHARE_DIR, SKILLS_DIR. Default PREFIX: ~/.local.\nA command link is installed under PREFIX/bin when the path is available.\n'
+      printf 'Usage: ./install.sh [--no-build] [--force] [--allow-write [DIRECTORY]]\nAllow exact roots or a subtree at or below a root.\nBuild and install the current checkout. --no-build reuses target/release.\n--force backs up and replaces a differing active skill.\nOverrides: PREFIX, BIN_DIR, SHARE_DIR, SKILLS_DIR. Default PREFIX: ~/.local.\nA command link is installed under PREFIX/bin when the path is available.\n'
       exit 0 ;;
     *) printf 'Error: unknown install option: %s\n' "$1" >&2; exit 2 ;;
   esac

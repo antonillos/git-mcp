@@ -33,8 +33,8 @@ def arguments(command, args, binary, roots, write):
         scope = directory.resolve(strict=True)
         if not directory.is_absolute() or not scope.is_dir():
             raise ValueError("Expected an absolute write directory")
-        if not any(Path(root).resolve() in scope.parents for root in merged):
-            raise ValueError("Write directory must be strictly inside a configured root")
+        if not any(scope.is_relative_to(Path(root).resolve()) for root in merged):
+            raise ValueError("Write directory must be at or below a configured root")
         normalized.append(f"--allow-write={scope}")
     return [binary] + list(dict.fromkeys(normalized)) + [item for path in merged for item in ("--root", path)]
 

@@ -74,12 +74,8 @@ impl Scope {
                 return Err("Expected an absolute write directory");
             }
             let dir = path.canonicalize().map_err(|_| "Invalid write directory")?;
-            if !dir.is_dir()
-                || !roots
-                    .iter()
-                    .any(|root| dir != *root && dir.starts_with(root))
-            {
-                return Err("Write directory must be strictly inside a configured root");
+            if !dir.is_dir() || !roots.iter().any(|root| dir.starts_with(root)) {
+                return Err("Write directory must be at or below a configured root");
             }
             scope.subtrees.push(dir);
         }
