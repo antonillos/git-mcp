@@ -1,7 +1,7 @@
 # Git MCP policy
 
-Keep the default tool surface read-only. Require --allow-write and an exact
-configured checkout for delivery tools. Sign commits and verify signatures
+Keep the default tool surface read-only. Require --allow-write for delivery.
+Allow exact checkout roots or a canonical subtree strictly inside a read root. Sign commits and verify signatures
 before pushing. Never force push. Never accept arbitrary Git arguments, shell
 commands, environment overrides or client-supplied authorization roots.
 Require canonical checkout scope on every call. Keep outputs bounded and

@@ -17,9 +17,9 @@ struct Args {
     /// Trusted checkout or parent directory. Repeat for additional roots.
     #[arg(long, required = true)]
     root: Vec<PathBuf>,
-    /// Enable delivery tools for explicitly listed checkout roots only.
-    #[arg(long)]
-    allow_write: bool,
+    /// Allow exact roots only, or all checkouts under a strict subdirectory of a root.
+    #[arg(long, value_name = "DIRECTORY", num_args = 0..=1, default_missing_value = "__exact_roots__", action = clap::ArgAction::Append)]
+    allow_write: Vec<PathBuf>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -32,6 +32,7 @@ struct RootRequest {
 #[derive(Clone)]
 struct Server {
     roots: Vec<PathBuf>,
+    writes: delivery::Scope,
     router: ToolRouter<Self>,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -187,7 +188,7 @@ impl Server {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
         };
         let _guard = self.lock.lock().await;
-        delivery::stage(&self.roots, input)
+        delivery::stage(&self.writes, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
@@ -209,7 +210,7 @@ impl Server {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
         };
         let _guard = self.lock.lock().await;
-        delivery::unstage(&self.roots, input)
+        delivery::unstage(&self.writes, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
@@ -231,7 +232,7 @@ impl Server {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
         };
         let _guard = self.lock.lock().await;
-        delivery::commit(&self.roots, input)
+        delivery::commit(&self.writes, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
@@ -253,7 +254,7 @@ impl Server {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
         };
         let _guard = self.lock.lock().await;
-        delivery::verify_commit(&self.roots, input)
+        delivery::verify_commit(&self.writes, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
@@ -275,7 +276,7 @@ impl Server {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
         };
         let _guard = self.lock.lock().await;
-        delivery::remote_info(&self.roots, input)
+        delivery::remote_info(&self.writes, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
@@ -297,7 +298,7 @@ impl Server {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
         };
         let _guard = self.lock.lock().await;
-        delivery::push(&self.roots, input)
+        delivery::push(&self.writes, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
@@ -322,11 +323,13 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Expected directory roots".into());
     }
     let mut router = Server::tool_router();
-    if args.allow_write {
+    let writes = delivery::Scope::new(&roots, &args.allow_write)?;
+    if !args.allow_write.is_empty() {
         router += Server::delivery_router();
     }
     Server {
         roots,
+        writes,
         router,
         lock: Default::default(),
     }

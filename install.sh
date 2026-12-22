@@ -18,7 +18,13 @@ write_args=()
 
 while (( $# )); do
   case "$1" in
-    --allow-write) write_args=(--allow-write) ;;
+    --allow-write)
+      if [[ ${2:-} == /* ]]; then
+        write_args+=("--allow-write=$2")
+        shift
+      else
+        write_args+=(--allow-write)
+      fi ;;
     --root)
       [[ $# -ge 2 && -d "$2" && "$2" == /* ]] || { printf 'Expected an absolute root directory\n' >&2; exit 2; }
       roots+=("$2")
@@ -27,7 +33,7 @@ while (( $# )); do
     --no-build) build=false ;;
     -h|--help)
       printf 'Register git-mcp in Codex and OpenCode and install their shared skill. Repeat --root /absolute/path to add roots. Default: this checkout.\n'
-      printf 'Usage: ./install.sh [--no-build] [--force] [--allow-write]\n--allow-write enables delivery for all listed checkout roots in both clients.\nBuild and install the current checkout. --no-build reuses target/release.\n--force backs up and replaces a differing active skill.\nOverrides: PREFIX, BIN_DIR, SHARE_DIR, SKILLS_DIR. Default PREFIX: ~/.local.\nA command link is installed under PREFIX/bin when the path is available.\n'
+      printf 'Usage: ./install.sh [--no-build] [--force] [--allow-write [DIRECTORY]]\nAllow exact roots or a subtree strictly inside a root.\nBuild and install the current checkout. --no-build reuses target/release.\n--force backs up and replaces a differing active skill.\nOverrides: PREFIX, BIN_DIR, SHARE_DIR, SKILLS_DIR. Default PREFIX: ~/.local.\nA command link is installed under PREFIX/bin when the path is available.\n'
       exit 0 ;;
     *) printf 'Error: unknown install option: %s\n' "$1" >&2; exit 2 ;;
   esac

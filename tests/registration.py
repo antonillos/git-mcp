@@ -57,6 +57,40 @@ class Registration(unittest.TestCase):
             self.assertIn('"/a,}"', config.read_text())
             self.assertIn('"/b, ]"', config.read_text())
 
+    def test_worktree_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scope = root / "worktrees"
+            scope.mkdir()
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            command = ["python3", "register.py", "/bin/git-mcp"]
+            for invalid in (root, root.parent):
+                result = subprocess.run([*command, f"--allow-write={invalid}", root],
+                                        env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+            flag = f"--allow-write={scope}"
+            subprocess.run([*command, flag, root], env=env, check=True)
+            subprocess.run([*command, root], env=env, check=True)
+            for path in ("config.toml", "opencode/opencode.json"):
+                self.assertEqual((root / path).read_text().count(flag), 1)
+
+    def test_multiple_worktree_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            first = root / "first"
+            second = root / "second"
+            first.mkdir()
+            second.mkdir()
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            command = ["python3", "register.py", "/bin/git-mcp"]
+            flags = [f"--allow-write={first}", f"--allow-write={second}"]
+            subprocess.run([*command, *flags, root], env=env, check=True)
+            subprocess.run([*command, root], env=env, check=True)
+            for path in ("config.toml", "opencode/opencode.json"):
+                text = (root / path).read_text()
+                for flag in flags:
+                    self.assertEqual(text.count(flag), 1)
+
     def test_write_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)

@@ -38,7 +38,13 @@ impl Client {
         Self::start(root, false)
     }
     fn start(root: &Path, write: bool) -> Self {
+        Self::scoped(root, write, None)
+    }
+    fn scoped(root: &Path, write: bool, scope: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_git-mcp"));
+        if let Some(scope) = scope {
+            command.arg("--allow-write").arg(scope);
+        }
         if write {
             let path = std::env::var_os("PATH").unwrap();
             let paths = std::iter::once(root.join("bin")).chain(std::env::split_paths(&path));
@@ -279,6 +285,72 @@ fn check_changes() {
     c.reject(check, json!({"directory":dir,"max_bytes":0}));
     c.reject(check, json!({"directory":dir,"args":["--exit-code"]}));
     assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn worktree_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    git(dir, &["commit", "--allow-empty", "-m", "fixture"]);
+    let scope = dir.join("trees");
+    fs::create_dir(&scope).unwrap();
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_git-mcp"));
+    let mut c = Client(
+        command
+            .arg("--root")
+            .arg(dir)
+            .arg("--allow-write")
+            .arg(&scope)
+            .arg("--allow-write")
+            .arg(&other)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    c.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+    writeln!(
+        c.0.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    for name in ["trees/group/one", "trees/two", "other/three", "trees-other"] {
+        git(dir, &["worktree", "add", "--detach", name]);
+        let path = dir.join(name);
+        fs::write(path.join("a"), "change").unwrap();
+        let args = json!({"directory":path,"paths":["a"]});
+        if name == "trees-other" {
+            c.reject("git_stage", args);
+            assert_eq!(
+                c.ok("repo_inspect", json!({"directory":path}))["status"]["untracked"],
+                1
+            );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&path, scope.join("escape")).unwrap();
+                c.reject(
+                    "git_stage",
+                    json!({"directory":scope.join("escape"),"paths":["a"]}),
+                );
+            }
+        } else {
+            assert_eq!(c.ok("git_stage", args)["ok"], true);
+        }
+    }
+    for invalid in [dir, dir.parent().unwrap(), Path::new(".")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_git-mcp"))
+            .arg("--root")
+            .arg(dir)
+            .arg("--allow-write")
+            .arg(invalid)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
 }
 
 #[test]

@@ -11,19 +11,32 @@ NAME = "git-mcp"
 
 
 def arguments(command, args, binary, roots, write):
-    enabled = args[:1] == ["--allow-write"]
-    if enabled:
+    enabled = []
+    while args and args[0].split("=")[0] == "--allow-write":
+        enabled.append(args[0])
         args = args[1:]
     if Path(command).name != NAME or len(args) % 2 or any(x != "--root" for x in args[::2]):
         raise ValueError("Unexpected git-mcp command. Review the existing registration.")
     previous = args[1::2]
     merged = dict.fromkeys(previous + roots)
-    if write and set(previous) - set(roots):
+    if "--allow-write" in write and set(previous) - set(roots):
         raise ValueError("List every existing root explicitly to enable writes")
-    if enabled and not write and set(roots) - set(previous):
+    if "--allow-write" in enabled and not write and set(roots) - set(previous):
         raise ValueError("Cannot add roots to a writable registration without explicit --allow-write")
-    flags = ["--allow-write"] if enabled or write else []
-    return [binary] + flags + [item for path in merged for item in ("--root", path)]
+    flags = write or enabled
+    normalized = []
+    for flag in flags:
+        if "=" not in flag:
+            normalized.append(flag)
+            continue
+        directory = Path(flag.split("=", 1)[1])
+        scope = directory.resolve(strict=True)
+        if not directory.is_absolute() or not scope.is_dir():
+            raise ValueError("Expected an absolute write directory")
+        if not any(Path(root).resolve() in scope.parents for root in merged):
+            raise ValueError("Write directory must be strictly inside a configured root")
+        normalized.append(f"--allow-write={scope}")
+    return [binary] + list(dict.fromkeys(normalized)) + [item for path in merged for item in ("--root", path)]
 
 
 def codex(text, binary, roots, write):
@@ -130,8 +143,9 @@ def opencode(text, binary, roots, write):
 
 
 def register(binary, *paths):
-    write = paths[:1] == ("--allow-write",)
-    if write:
+    write = []
+    while paths and paths[0].split("=")[0] == "--allow-write":
+        write.append(paths[0])
         paths = paths[1:]
     roots = []
     for path in paths:

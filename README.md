@@ -32,14 +32,49 @@ installer arguments for review. Obtain explicit approval, then run those
 arguments from this trusted checkout. The installer resolves symlinks before
 persisting roots. An authorized parent includes all nested repositories.
 
-For manual registration use the absolute binary path and arguments. For
-example, a Codex configuration fragment is
+For manual registration, use one server entry with the absolute binary path.
+Replace the example paths with existing directories.
+
+### Codex
+
+Add this entry to `~/.codex/config.toml`.
 
 ```toml
 [mcp_servers.git-mcp]
 command = "/absolute/home/.local/libexec/git-mcp/git-mcp"
-args = ["--root", "/absolute/checkout"]
+args = ["--allow-write=/absolute/home/Projects/worktrees","--allow-write=/absolute/home/.codex/worktrees/git-mcp","--root","/absolute/home/Projects","--root","/absolute/home/.codex/worktrees"]
 ```
+
+### OpenCode
+
+Merge this fragment into `~/.config/opencode/opencode.jsonc` or the active
+OpenCode configuration. The example uses the OpenCode V2 `mcp.servers`
+layout. In V1, put the `git-mcp` entry directly under `mcp`.
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "git-mcp": {
+        "type": "local",
+        "command": [
+          "/absolute/home/.local/libexec/git-mcp/git-mcp",
+          "--allow-write=/absolute/home/Projects/worktrees",
+          "--allow-write=/absolute/home/.codex/worktrees/git-mcp",
+          "--root",
+          "/absolute/home/Projects",
+          "--root",
+          "/absolute/home/.codex/worktrees"
+        ]
+      }
+    }
+  }
+}
+```
+
+Both examples grant read access under two roots and write access under two
+subdirectories. New worktrees within those subdirectories inherit write
+access. Restart the client after editing its configuration.
 
 ## Tools
 
@@ -94,13 +129,35 @@ requests may instead produce a JSON-RPC error before tool dispatch.
 
 ## Optional delivery tools
 
-Run `git-mcp --allow-write --root /absolute/checkout` or register it in
-both clients with `./install.sh --allow-write --root /absolute/checkout`.
-Only exact canonical roots qualify for delivery. List each linked worktree
-separately. When enabling writes, repeat every existing root explicitly.
-Reinstalling preserves the flag. Remove it from both clients and restart
-them to disable delivery. The flag enables operations for any connected
-client. It does not collect user approvals.
+For temporary worktrees, create a shared directory once and grant access
+to its subtree. For example, with an existing `$HOME/Projects/worktrees`:
+
+```sh
+./install.sh --root "$HOME/Projects" --root "$HOME/OtherProjects" \
+  --allow-write "$HOME/Projects/worktrees" \
+  --allow-write "$HOME/OtherProjects/worktrees"
+```
+
+The same options work with the standalone binary. After reloading both
+clients once, any checkout under `worktrees`, including worktrees created
+later, can use delivery tools. Removing a worktree requires no configuration
+cleanup. Sibling directories remain read-only. Only grant this scope if you
+trust every current and future repository in it.
+
+The write directory must exist and resolve strictly below a configured
+read root. Equal, parent and unrelated paths are rejected. Symlinks are
+resolved before checking containment. Each call still takes the absolute
+checkout top level as `directory`. A linked worktree shares Git metadata
+with its main repository.
+
+Without a directory, `--allow-write` retains the original exact-root mode.
+For example, `git-mcp --root /absolute/checkout --allow-write` permits that
+checkout alone. Repeat all existing roots when enabling exact-root mode.
+Repeat both options to configure multiple read roots and write directories.
+Installing with write directories replaces the previous write scopes.
+Reinstalling without the option preserves it. To disable delivery, remove
+the option and its value from both clients and restart them. The flag
+enables operations for any connected client. It does not collect approvals.
 
 All six tools require `directory`. Calls are serialized within one server.
 Avoid concurrent edits from other processes. Inspect the staged diff and

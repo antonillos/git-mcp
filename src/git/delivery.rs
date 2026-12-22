@@ -53,11 +53,48 @@ fn failed() -> ToolError {
     )
 }
 
-async fn checkout(roots: &[PathBuf], directory: &Path) -> Result<Repo> {
-    let repo = Repo::open(roots, directory).await?;
-    if !roots.contains(&repo.0) {
+#[derive(Clone)]
+pub struct Scope {
+    exact: Vec<PathBuf>,
+    subtrees: Vec<PathBuf>,
+}
+
+impl Scope {
+    pub fn new(roots: &[PathBuf], paths: &[PathBuf]) -> std::result::Result<Self, &'static str> {
+        let mut scope = Self {
+            exact: Vec::new(),
+            subtrees: Vec::new(),
+        };
+        for path in paths {
+            if path == Path::new("__exact_roots__") {
+                scope.exact = roots.to_vec();
+                continue;
+            }
+            if !path.is_absolute() {
+                return Err("Expected an absolute write directory");
+            }
+            let dir = path.canonicalize().map_err(|_| "Invalid write directory")?;
+            if !dir.is_dir()
+                || !roots
+                    .iter()
+                    .any(|root| dir != *root && dir.starts_with(root))
+            {
+                return Err("Write directory must be strictly inside a configured root");
+            }
+            scope.subtrees.push(dir);
+        }
+        Ok(scope)
+    }
+}
+
+async fn checkout(scope: &Scope, directory: &Path) -> Result<Repo> {
+    let mut roots = scope.exact.clone();
+    roots.extend(scope.subtrees.iter().cloned());
+    let repo = Repo::open(&roots, directory).await?;
+    if !scope.exact.contains(&repo.0) && !scope.subtrees.iter().any(|path| repo.0.starts_with(path))
+    {
         return Err(ToolError::RootNotAllowed(
-            "Delivery requires an exact checkout root",
+            "Delivery requires an authorized checkout",
         ));
     }
     Ok(repo)
@@ -107,15 +144,15 @@ async fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-pub async fn stage(roots: &[PathBuf], input: Paths) -> Result<Value> {
+pub async fn stage(roots: &Scope, input: Paths) -> Result<Value> {
     change_index(roots, input, &["add", "--"]).await
 }
 
-pub async fn unstage(roots: &[PathBuf], input: Paths) -> Result<Value> {
+pub async fn unstage(roots: &Scope, input: Paths) -> Result<Value> {
     change_index(roots, input, &["reset", "-q", "--"]).await
 }
 
-async fn change_index(roots: &[PathBuf], input: Paths, args: &[&str]) -> Result<Value> {
+async fn change_index(roots: &Scope, input: Paths, args: &[&str]) -> Result<Value> {
     validate_paths(&input.paths)?;
     if input.paths.is_empty() {
         return Err(ToolError::InvalidParams("Specify literal paths"));
@@ -140,7 +177,7 @@ async fn verify(repo: &Repo, oid: &str) -> Result<()> {
     run(git(repo).args(["verify-commit", "--", oid])).await
 }
 
-pub async fn verify_commit(roots: &[PathBuf], input: Revision) -> Result<Value> {
+pub async fn verify_commit(roots: &Scope, input: Revision) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
     verify(&repo, &input.commit).await?;
     Ok(json!({"commit":input.commit,"verified":true}))
@@ -150,7 +187,7 @@ fn valid_message(message: &str) -> bool {
     !message.trim().is_empty() && message.len() <= 8192 && !message.contains('\0')
 }
 
-pub async fn commit(roots: &[PathBuf], input: Commit) -> Result<Value> {
+pub async fn commit(roots: &Scope, input: Commit) -> Result<Value> {
     if !valid_message(&input.message) {
         return Err(ToolError::InvalidParams(
             "Expected a non-empty message up to 8192 bytes",
@@ -247,7 +284,7 @@ async fn preflight(repo: &Repo, repository: &str) -> Result<String> {
     .map_err(|_| ToolError::Timeout("Remote verification timed out"))?
 }
 
-pub async fn remote_info(roots: &[PathBuf], input: Remote) -> Result<Value> {
+pub async fn remote_info(roots: &Scope, input: Remote) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
     let login = preflight(&repo, &input.repository).await?;
     Ok(json!({"remote":"origin","repository":input.repository,"login":login}))
@@ -261,7 +298,7 @@ async fn verify_target(repo: &Repo, input: &Push) -> Result<()> {
     verify(repo, &input.commit).await
 }
 
-pub async fn push(roots: &[PathBuf], input: Push) -> Result<Value> {
+pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
     verify_target(&repo, &input).await?;
     if preflight(&repo, &input.repository).await? != input.login {
