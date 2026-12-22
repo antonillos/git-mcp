@@ -13,13 +13,18 @@ case "${OSTYPE:-}" in
 esac
 build=true
 force=false
+roots=()
 
 while (( $# )); do
   case "$1" in
+    --root)
+      [[ $# -ge 2 && -d "$2" && "$2" == /* ]] || { printf 'Expected an absolute root directory\n' >&2; exit 2; }
+      roots+=("$2")
+      shift ;;
     --force) force=true ;;
     --no-build) build=false ;;
     -h|--help)
-      printf 'Install git-mcp and the shared Codex and OpenCode skill in ~/.agents/skills by default.\n'
+      printf 'Register git-mcp in Codex and OpenCode and install their shared skill. Repeat --root /absolute/path to add roots. Default: this checkout.\n'
       printf 'Usage: ./install.sh [--no-build] [--force]\nBuild and install the current checkout. --no-build reuses target/release.\n--force backs up and replaces a differing active skill.\nOverrides: PREFIX, BIN_DIR, SHARE_DIR, SKILLS_DIR. Default PREFIX: ~/.local.\nA command link is installed under PREFIX/bin when the path is available.\n'
       exit 0 ;;
     *) printf 'Error: unknown install option: %s\n' "$1" >&2; exit 2 ;;
@@ -77,6 +82,9 @@ mv -f -- "${pending}" "${bin_dir}/${binary}"
 printf 'Installed binary: %s\nInstalled skill: %s\n' "${bin_dir}/${binary}" "${skill_dir}/SKILL.md"
 
 binary_path="$(CDPATH= cd -- "${bin_dir}" && pwd -P)/${binary}"
+if (( ${#roots[@]} == 0 )); then roots=("$script_dir"); fi
+python3 "$script_dir/register.py" "$binary_path" "${roots[@]}"
+printf 'Registered git-mcp. Reload Codex and OpenCode.\n'
 mkdir -p -- "${launcher_dir}"
 launcher_path="${launcher_dir}/${binary}"
 if [[ ! "${launcher_path}" -ef "${binary_path}" ]]; then

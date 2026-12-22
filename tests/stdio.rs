@@ -91,7 +91,11 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
+    let plan = c.ok("repo_root_plan", json!({"directory":dir.parent().unwrap()}));
+    assert_eq!(plan["status"], "approval_required");
+    c.reject("repo_inspect", json!({"directory":dir.parent().unwrap()}));
+    c.reject("repo_root_plan", json!({"directory":"../"}));
     assert!(
         tools
             .iter()

@@ -60,13 +60,16 @@ impl Repo {
         }
         let path = directory.canonicalize().map_err(|_| "Invalid directory")?;
         if !roots.iter().any(|root| path.starts_with(root)) {
-            return Err("Outside allowed roots".into());
+            return Err("root_not_allowed: request repo_root_plan".into());
         }
         let repo = Self(path);
         if !repo.0.join(".git").exists() {
-            return Err("Expected checkout root".into());
+            return Err("invalid_checkout: expected checkout root".into());
         }
-        let top = repo.read(&["rev-parse", "--show-toplevel"]).await?;
+        let top = repo
+            .read(&["rev-parse", "--show-toplevel"])
+            .await
+            .map_err(|error| format!("checkout_probe: {error}"))?;
         if top.strip_suffix('\n').map(Path::new) != Some(repo.0.as_path()) {
             return Err("Checkout mismatch".into());
         }
@@ -77,7 +80,15 @@ impl Repo {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.0)
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env(
+                "HOME",
+                std::env::var_os("HOME").unwrap_or_else(|| "/".into()),
+            )
+            .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -107,23 +118,18 @@ impl Repo {
                 .command(args)
                 .args(paths)
                 .spawn()
-                .map_err(|_| "Cannot start Git")?;
-            let mut bytes = Vec::new();
-            child
-                .stdout
-                .take()
-                .ok_or("Missing stdout")?
-                .take(limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|_| "Git read failed")?;
+                .map_err(|e| format!("git_spawn_failed: {:?}", e.kind()))?;
+            let mut bytes = read_stdout(&mut child, limit).await?;
             if bytes.len() > limit {
                 bytes.truncate(limit);
                 let _ = child.kill().await;
                 return Ok((bytes, true));
             }
-            if !child.wait().await.map_err(|_| "Git wait failed")?.success() {
-                return Err("Git operation failed".into());
+            let status = child.wait().await.map_err(|_| "git_wait_failed")?;
+            if !status.success() {
+                let operation = args[0];
+                let code = status.code().unwrap_or(-1);
+                return Err(format!("git_failed: {operation} (exit {code})"));
             }
             Ok((bytes, false))
         })
@@ -159,6 +165,19 @@ impl Repo {
             .await?;
         Ok(oid.trim().to_owned())
     }
+}
+
+async fn read_stdout(child: &mut tokio::process::Child, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or("Missing stdout")?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| "Git read failed")?;
+    Ok(bytes)
 }
 
 const FLAGS: &[&str] = &[

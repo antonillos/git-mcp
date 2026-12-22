@@ -16,12 +16,19 @@ Use stable Rust with edition 2024 support and a recent Git on PATH.
 The installer builds a locked release, installs the binary under
 `~/.local/libexec/git-mcp`, links it in `~/.local/bin` when available,
 and installs one shared skill for Codex and OpenCode under
-`~/.agents/skills/git-mcp`. It leaves client
-configuration untouched. Use `--no-build` to reuse a release binary or
+`~/.agents/skills/git-mcp`. Python 3.11+ registers both clients, preserving existing roots.
+Use `--no-build` to reuse a release binary or
 `--force` to back up and replace a modified skill. See `./install.sh --help`
 for directory overrides.
 
-Register the absolute binary path and arguments in your MCP client. For
+By default the installer trusts this checkout. Repeat `--root /absolute/path`
+to select specific directories instead. Restart both clients after installation.
+The read-only `repo_root_plan` tool accepts an absolute directory and returns
+installer arguments for review. Obtain explicit approval, then run those
+arguments from this trusted checkout. The installer resolves symlinks before
+persisting roots. An authorized parent includes all nested repositories.
+
+For manual registration use the absolute binary path and arguments. For
 example, a Codex configuration fragment is
 
 ```toml
