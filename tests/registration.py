@@ -72,6 +72,19 @@ class Registration(unittest.TestCase):
                 self.assertEqual(text.count("--allow-write"), 1)
                 self.assertNotIn(str(other), text)
 
+    def test_invalid_config_reports_file_and_original_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            config = Path(tmp) / "opencode" / "opencode.jsonc"
+            config.parent.mkdir()
+            config.write_text('{\n/* comment\non two lines */\n"a": 1\n"b": 2\n}')
+            result = subprocess.run(["python3", "register.py", "/bin/git-mcp", tmp],
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(config), result.stderr)
+            self.assertIn("line 5", result.stderr)
+            self.assertFalse((Path(tmp) / "config.toml").exists())
+
     def test_merge_and_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

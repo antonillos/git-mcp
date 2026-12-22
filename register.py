@@ -60,7 +60,7 @@ def parse_opencode(text):
     # Mask comments without moving offsets or touching quoted strings.
     strings = r'"(?:\\.|[^"\\])*"'
     clean = re.sub(strings + r'|//[^\n]*|/\*.*?\*/',
-                   lambda m: m[0] if m[0].startswith('"') else ' ' * len(m[0]), text, flags=re.S)
+                   lambda m: m[0] if m[0].startswith('"') else re.sub(r'[^\n]', ' ', m[0]), text, flags=re.S)
     clean = re.sub(strings + r'|,(?=\s*[}\]])',
                    lambda m: ' ' if m[0] == ',' else m[0], clean)
     return clean, json.loads(clean, object_pairs_hook=unique)
@@ -78,7 +78,10 @@ def select_opencode(config):
         text = path.read_text()
         if not text.strip():
             continue
-        _, data = parse_opencode(text)
+        try:
+            _, data = parse_opencode(text)
+        except ValueError as error:
+            raise ValueError(f"Invalid OpenCode configuration {path}: {error}") from error
         mcp = data.get("mcp", {})
         if NAME in mcp or NAME in mcp.get("servers", {}):
             owners.append(path)
@@ -146,7 +149,10 @@ def register(binary, *paths):
         if path.is_symlink():
             raise ValueError("Refusing symlinked configuration")
         old = path.read_text() if path.exists() else default
-        new = merge(old, binary, roots, write)
+        try:
+            new = merge(old, binary, roots, write)
+        except ValueError as error:
+            raise ValueError(f"Cannot process configuration {path}: {error}") from error
         if merge(new, binary, roots, write) != new:
             raise ValueError("Unstable registration")
         if new != old:
