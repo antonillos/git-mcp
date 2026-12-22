@@ -57,6 +57,21 @@ class Registration(unittest.TestCase):
             self.assertIn('"/a,}"', config.read_text())
             self.assertIn('"/b, ]"', config.read_text())
 
+    def test_write_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            command = ["python3", "register.py", "/bin/git-mcp"]
+            other = Path(tmp) / "other"
+            other.mkdir()
+            subprocess.run([*command, tmp], env=env, check=True)
+            for args in (["--allow-write", other], ["--allow-write", tmp], [tmp], [other]):
+                result = subprocess.run([*command, *args], env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, args[-1] == tmp)
+            for path in ("config.toml", "opencode/opencode.json"):
+                text = (Path(tmp) / path).read_text()
+                self.assertEqual(text.count("--allow-write"), 1)
+                self.assertNotIn(str(other), text)
+
     def test_merge_and_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1,5 +1,7 @@
+use crate::git::delivery;
 use crate::git::{self, Diff, Inspect};
 use clap::Parser;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -15,6 +17,9 @@ struct Args {
     /// Trusted checkout or parent directory. Repeat for additional roots.
     #[arg(long, required = true)]
     root: Vec<PathBuf>,
+    /// Enable delivery tools for explicitly listed checkout roots only.
+    #[arg(long)]
+    allow_write: bool,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -27,6 +32,8 @@ struct RootRequest {
 #[derive(Clone)]
 struct Server {
     roots: Vec<PathBuf>,
+    router: ToolRouter<Self>,
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 // Keep argument errors inside the structured tool result, including unknown fields.
@@ -162,7 +169,142 @@ impl Server {
     }
 }
 
-#[tool_handler]
+#[tool_router(router = delivery_router)]
+impl Server {
+    #[tool(
+        description = "Stage literal relative paths including deletions.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn git_stage(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Paths>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::stage(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Remove paths from the index without modifying working files.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn git_unstage(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Paths>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::unstage(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Create a signed commit from the staged changes and verify it.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn git_commit(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Commit>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::commit(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Verify the signature of a full commit ID.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn git_verify_commit(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Revision>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::verify_commit(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Check the origin push destination and authenticated GitHub SSH login.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn git_remote_info(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Remote>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::remote_info(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Push a verified signed HEAD to the same branch on the expected GitHub origin.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn git_push(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Push>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::push(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+}
+
+#[tool_handler(router = self.router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -170,7 +312,8 @@ impl ServerHandler for Server {
 }
 
 pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    let roots = Args::parse()
+    let args = Args::parse();
+    let roots = args
         .root
         .into_iter()
         .map(std::fs::canonicalize)
@@ -178,10 +321,18 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if roots.iter().any(|p| !p.is_dir()) {
         return Err("Expected directory roots".into());
     }
-    Server { roots }
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
+    let mut router = Server::tool_router();
+    if args.allow_write {
+        router += Server::delivery_router();
+    }
+    Server {
+        roots,
+        router,
+        lock: Default::default(),
+    }
+    .serve(rmcp::transport::stdio())
+    .await?
+    .waiting()
+    .await?;
     Ok(())
 }

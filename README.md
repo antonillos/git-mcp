@@ -1,8 +1,8 @@
 # git-mcp
 
-A local, read-only MCP server for trusted Git checkouts on macOS and Linux.
+A local MCP server, read-only by default, for trusted Git checkouts on macOS and Linux.
 It speaks MCP over stdio and runs a fixed set of Git commands. No OpenCode
-service, remote hosting API or credentials are required.
+service, remote hosting API or credentials are required for inspection.
 
 ## Build and launch
 
@@ -92,15 +92,48 @@ All tool results expose JSON in `structuredContent`. Tool failures set
 `isError: true` and provide `error.code` and `error.message`. Invalid RPC
 requests may instead produce a JSON-RPC error before tool dispatch.
 
+## Optional delivery tools
+
+Run `git-mcp --allow-write --root /absolute/checkout` or register it in
+both clients with `./install.sh --allow-write --root /absolute/checkout`.
+Only exact canonical roots qualify for delivery. List each linked worktree
+separately. When enabling writes, repeat every existing root explicitly.
+Reinstalling preserves the flag. Remove it from both clients and restart
+them to disable delivery. The flag enables operations for any connected
+client. It does not collect user approvals.
+
+All six tools require `directory`. Calls are serialized within one server.
+Avoid concurrent edits from other processes. Inspect the staged diff and
+obtain authorization before committing or publishing.
+
+| Tool | Additional fields | Effect |
+| --- | --- | --- |
+| `git_stage` | `paths` | Stage 1–64 literal relative paths including deletions. Directories include descendants. |
+| `git_unstage` | `paths` | Reset selected index entries to HEAD, keeping working files. |
+| `git_commit` | `message` | Sign the entire index and verify the resulting commit. Limit 8192 bytes. |
+| `git_verify_commit` | `commit` | Verify a full commit ID using Git's configured trust policy. |
+| `git_remote_info` | `repository` | Check the effective origin push URL and return the authenticated SSH login. |
+| `git_push` | `repository`, `login`, `branch`, `commit` | Verify the signed HEAD and expected identity, then push its SHA to the same branch without force. |
+
+Use `owner/repo` for `repository`. Only one effective origin destination
+matching `git@github.com:owner/repo.git` is supported. SSH uses batch mode,
+strict host key checking and the user's SSH configuration. HTTPS, host
+aliases in the URL and custom Git SSH commands are unsupported. Configure
+signing and verification first, including an allowed signers file for SSH
+signatures. Delivery honors Git hooks and user configuration. Trust both
+before enabling it. A failed verification can leave a local commit.
+After a timeout (60 seconds per delivery command, 15 for remote checks)
+or cancellation, inspect local and remote state before retrying.
+
 ## Trust boundary
 
 Register only trusted repositories, including their Git configuration,
 metadata, attributes and filters. Root checks restrict checkout selection.
 They do not sandbox Git. Local clean filters can execute programs and
-patches may contain secrets. Review output before sharing. The server
+patches may contain secrets. Review output before sharing. The inspection runner
 disables optional locks, external diffs, textconv, fsmonitor, hooks, lazy
 fetches and global/system configuration. Results can differ from an
-interactive shell. There is no generic command, write or history tool.
+interactive shell. There is no generic command tool.
 
 ## Quality
 

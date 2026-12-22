@@ -35,8 +35,21 @@ impl Drop for Client {
 
 impl Client {
     fn new(root: &Path) -> Self {
+        Self::start(root, false)
+    }
+    fn start(root: &Path, write: bool) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_git-mcp"));
+        if write {
+            let path = std::env::var_os("PATH").unwrap();
+            let paths = std::iter::once(root.join("bin")).chain(std::env::split_paths(&path));
+            command
+                .arg("--allow-write")
+                .env("HOME", root)
+                .env("XDG_CONFIG_HOME", root)
+                .env("PATH", std::env::join_paths(paths).unwrap());
+        }
         let mut c = Self(
-            Command::new(env!("CARGO_BIN_EXE_git-mcp"))
+            command
                 .arg("--root")
                 .arg(root)
                 .stdin(Stdio::piped())
@@ -109,6 +122,7 @@ fn inspect_and_compare() {
             .all(|t| t["annotations"]["readOnlyHint"] == true)
     );
     let args = json!({"directory":dir});
+    c.reject("git_stage", json!({"directory":dir,"paths":["a"]}));
     let empty = c.ok("repo_inspect", args.clone());
     assert_eq!(empty["branch"], "main");
     assert_eq!(empty["detached"], false);
@@ -265,6 +279,163 @@ fn check_changes() {
     c.reject(check, json!({"directory":dir,"max_bytes":0}));
     c.reject(check, json!({"directory":dir,"args":["--exit-code"]}));
     assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn delivery_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    let mut c = Client::start(dir, true);
+    let list = c.request("tools/list", json!({}));
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+    for paths in [json!([]), json!([".."]), json!(["."]), json!(["/a"])] {
+        c.reject("git_stage", json!({"directory":dir,"paths":paths}));
+    }
+    c.reject(
+        "git_stage",
+        json!({"directory":dir,"paths":["a"],"force":true}),
+    );
+    c.reject("git_commit", json!({"directory":dir,"message":"  "}));
+    c.reject(
+        "git_verify_commit",
+        json!({"directory":dir,"commit":"--help"}),
+    );
+    c.reject(
+        "git_remote_info",
+        json!({"directory":dir,"repository":"../a"}),
+    );
+    c.reject(
+        "git_remote_info",
+        json!({"directory":dir,"repository":"a/b"}),
+    );
+    fs::write(dir.join("-a"), "before").unwrap();
+    let args = json!({"directory":dir,"paths":["-a"]});
+    assert_eq!(c.ok("git_stage", args.clone())["ok"], true);
+    assert_eq!(c.ok("git_unstage", args.clone())["ok"], true);
+    assert_eq!(
+        c.ok("repo_inspect", json!({"directory":dir}))["status"]["untracked"],
+        1
+    );
+    git(dir, &["add", "--", "-a"]);
+    git(dir, &["commit", "-m", "fixture"]);
+    fs::write(dir.join("-a"), "after").unwrap();
+    assert_eq!(c.ok("git_stage", args.clone())["ok"], true);
+    assert_eq!(c.ok("git_unstage", args)["ok"], true);
+    assert_eq!(fs::read_to_string(dir.join("-a")).unwrap(), "after");
+    git(dir, &["worktree", "add", "--detach", "linked"]);
+    let linked = dir.join("linked");
+    let linked_args = json!({"directory":linked,"paths":["-a"]});
+    c.reject("git_stage", linked_args.clone());
+    let mut other = Client::start(&linked, true);
+    assert_eq!(other.ok("git_stage", linked_args)["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_delivery() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["init", "--bare", "remote.git"]);
+    git(
+        dir,
+        &["remote", "add", "origin", "git@github.com:owner/demo.git"],
+    );
+    fs::create_dir(dir.join("bin")).unwrap();
+    let ssh = dir.join("bin/ssh");
+    fs::write(&ssh,r#"#!/bin/sh
+case "$*" in
+  *git-receive-pack*) exec git-receive-pack remote.git ;;
+  *) echo "Hi owner! You've successfully authenticated, but GitHub does not provide shell access." >&2; exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        Command::new("ssh-keygen")
+            .current_dir(dir)
+            .args(["-q", "-t", "ed25519", "-N", "", "-f", "key"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let public = fs::read_to_string(dir.join("key.pub")).unwrap();
+    fs::write(
+        dir.join("allowed"),
+        format!("test@example.invalid {public}"),
+    )
+    .unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("gpg.format", "ssh"),
+        ("user.signingkey", dir.join("key").to_str().unwrap()),
+        (
+            "gpg.ssh.allowedSignersFile",
+            dir.join("allowed").to_str().unwrap(),
+        ),
+    ] {
+        git(dir, &["config", key, value]);
+    }
+    let mut c = Client::start(dir, true);
+    fs::write(dir.join("a"), "content").unwrap();
+    let stage = json!({"directory":dir,"paths":["a"]});
+    assert_eq!(c.ok("git_stage", stage)["ok"], true);
+    let result = c.ok(
+        "git_commit",
+        json!({"directory":dir,"message":"test: sign fixture"}),
+    );
+    assert_eq!(result["verified"], true, "{result}");
+    let oid = &result["commit"];
+    assert_eq!(
+        c.ok("git_verify_commit", json!({"directory":dir,"commit":oid}))["verified"],
+        true
+    );
+    let remote = json!({"directory":dir,"repository":"owner/demo"});
+    assert_eq!(c.ok("git_remote_info", remote.clone())["login"], "owner");
+    let push = json!({"directory":dir,"commit":oid,"branch":"main","repository":"owner/demo","login":"owner"});
+    for (key, value) in [
+        ("login", "other"),
+        ("branch", "other"),
+        ("repository", "other/demo"),
+        ("commit", "stale"),
+        ("force", "true"),
+    ] {
+        let mut bad = push.clone();
+        bad[key] = json!(value);
+        c.reject("git_push", bad);
+    }
+    assert_eq!(c.ok("git_push", push)["commit"], *oid);
+    assert_eq!(
+        fs::read_to_string(dir.join("remote.git/refs/heads/main"))
+            .unwrap()
+            .trim(),
+        oid.as_str().unwrap()
+    );
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "git@github.com:owner/demo.git",
+        ],
+    );
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "git@github.com:other/demo.git",
+        ],
+    );
+    c.reject("git_remote_info", remote);
 }
 
 #[test]

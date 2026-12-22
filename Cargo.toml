@@ -2,7 +2,7 @@
 name = "git-mcp"
 version = "0.1.0"
 edition = "2024"
-description = "Local Model Context Protocol server for read-only Git inspection"
+description = "Local Model Context Protocol server for Git inspection and opt-in signed delivery"
 readme = "README.md"
 
 [dependencies]

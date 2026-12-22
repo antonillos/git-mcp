@@ -10,18 +10,26 @@ import tomllib
 NAME = "git-mcp"
 
 
-def arguments(command, args, binary, roots):
+def arguments(command, args, binary, roots, write):
+    enabled = args[:1] == ["--allow-write"]
+    if enabled:
+        args = args[1:]
     if Path(command).name != NAME or len(args) % 2 or any(x != "--root" for x in args[::2]):
         raise ValueError("Unexpected git-mcp command. Review the existing registration.")
     previous = args[1::2]
     merged = dict.fromkeys(previous + roots)
-    return [binary] + [item for path in merged for item in ("--root", path)]
+    if write and set(previous) - set(roots):
+        raise ValueError("List every existing root explicitly to enable writes")
+    if enabled and not write and set(roots) - set(previous):
+        raise ValueError("Cannot add roots to a writable registration without explicit --allow-write")
+    flags = ["--allow-write"] if enabled or write else []
+    return [binary] + flags + [item for path in merged for item in ("--root", path)]
 
 
-def codex(text, binary, roots):
+def codex(text, binary, roots, write):
     expected = tomllib.loads(text)
     entry = expected.setdefault("mcp_servers", {}).setdefault(NAME, {})
-    command = arguments(entry.get("command", binary), entry.get("args", []), binary, roots)
+    command = arguments(entry.get("command", binary), entry.get("args", []), binary, roots, write)
     if not entry:
         text += '\n[mcp_servers.git-mcp]\ncommand = ' + json.dumps(binary) + '\nargs = ' + json.dumps(command[1:]) + '\n'
     else:
@@ -79,7 +87,7 @@ def select_opencode(config):
     return (owners or files)[0]
 
 
-def opencode(text, binary, roots):
+def opencode(text, binary, roots, write):
     clean, data = parse_opencode(text if text.strip() else "{}")
     if not text.strip():
         text = "{}"
@@ -94,7 +102,7 @@ def opencode(text, binary, roots):
         if key not in obj:
             if key == "command":
                 raise ValueError("Missing OpenCode command")
-            value = {"type": "local", "command": arguments(binary, [], binary, roots)}
+            value = {"type": "local", "command": arguments(binary, [], binary, roots, write)}
             for parent in reversed(keys[index + 1:]):
                 value = {parent: value}
             addition = json.dumps(key) + ": " + json.dumps(value) + ("," if obj else "")
@@ -111,7 +119,7 @@ def opencode(text, binary, roots):
         if key == "command":
             if obj.get("type") != "local" or not isinstance(obj[key], list):
                 raise ValueError("Expected local OpenCode registration")
-            cmd = arguments(obj[key][0], obj[key][1:], binary, roots)
+            cmd = arguments(obj[key][0], obj[key][1:], binary, roots, write)
             return text[:start] + json.dumps(cmd) + text[pos:]
         obj = obj[key]
         if not isinstance(obj, dict):
@@ -119,6 +127,9 @@ def opencode(text, binary, roots):
 
 
 def register(binary, *paths):
+    write = paths[:1] == ("--allow-write",)
+    if write:
+        paths = paths[1:]
     roots = []
     for path in paths:
         root = Path(path).resolve(strict=True)
@@ -135,8 +146,8 @@ def register(binary, *paths):
         if path.is_symlink():
             raise ValueError("Refusing symlinked configuration")
         old = path.read_text() if path.exists() else default
-        new = merge(old, binary, roots)
-        if merge(new, binary, roots) != new:
+        new = merge(old, binary, roots, write)
+        if merge(new, binary, roots, write) != new:
             raise ValueError("Unstable registration")
         if new != old:
             plans.append((path, old, new, default))
