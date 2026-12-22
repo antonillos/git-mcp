@@ -1,0 +1,196 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out);
+}
+
+struct Client(Child);
+impl Drop for Client {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+impl Client {
+    fn new(root: &Path) -> Self {
+        let mut c = Self(
+            Command::new(env!("CARGO_BIN_EXE_git-mcp"))
+                .arg("--root")
+                .arg(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        c.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+        writeln!(
+            c.0.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .unwrap();
+        c
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        writeln!(
+            self.0.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(self.0.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name":name,"arguments":args}))
+    }
+    fn ok(&mut self, name: &str, args: Value) -> Value {
+        let r = self.call(name, args);
+        assert!(r["result"]["structuredContent"].is_object(), "{r}");
+        r["result"]["structuredContent"].clone()
+    }
+    fn reject(&mut self, name: &str, args: Value) {
+        let r = self.call(name, args);
+        assert!(
+            r["error"].is_object() || r["result"]["isError"] == true,
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn inspect_and_compare() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    let mut c = Client::new(dir);
+    let list = c.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true)
+    );
+    let args = json!({"directory":dir});
+    let empty = c.ok("repo_inspect", args.clone());
+    assert_eq!(empty["branch"], "main");
+    assert!(empty["head"].is_null());
+    let file = dir.join("a");
+    fs::write(&file, "first\n").unwrap();
+    git(dir, &["add", "a"]);
+    git(dir, &["commit", "-m", "fixture"]);
+    fs::write(&file, "second\n").unwrap();
+    git(dir, &["add", "a"]);
+    fs::write(&file, "third\n").unwrap();
+    fs::write(dir.join("other"), "private").unwrap();
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let state = c.ok(
+        "repo_inspect",
+        json!({"directory":dir,"summary":true,"base":"HEAD"}),
+    );
+    assert_eq!(
+        state["status"],
+        json!({"changed":2,"staged":1,"unstaged":1,"untracked":1,"conflicts":0})
+    );
+    assert_eq!(state["head"], state["base"]);
+    assert!(state["staged_stat"].as_str().unwrap().contains("1 file"));
+    assert!(
+        c.ok("repo_diff", args)["output"]
+            .as_str()
+            .unwrap()
+            .contains("1 file")
+    );
+    for (mode, base, from, to) in [
+        ("staged", None, "first", "second"),
+        ("unstaged", None, "second", "third"),
+        ("base", Some("main"), "first", "third"),
+    ] {
+        let r = c.ok(
+            "repo_diff",
+            json!({"directory":dir,"mode":mode,"base":base,"format":"patch","paths":["a"]}),
+        );
+        let patch = r["output"].as_str().unwrap();
+        assert!(patch.contains(&format!("-{from}\n+{to}")));
+        assert_eq!(r["truncated"], false);
+    }
+    assert_eq!(
+        c.ok("repo_diff", json!({"directory":dir,"paths":["*"]}))["bytes"],
+        0
+    );
+    let cut = c.ok("repo_diff", json!({"directory":dir,"max_bytes":3}));
+    assert_eq!(cut["bytes"], 3);
+    assert_eq!(cut["truncated"], true);
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    let mut c = Client::new(dir);
+    for bad in [
+        json!({"paths":["../a"]}),
+        json!({"paths":["/a"]}),
+        json!({"max_bytes":0}),
+        json!({"max_bytes":65537}),
+        json!({"mode":"base"}),
+        json!({"base":"HEAD"}),
+        json!({"mode":"base","base":"--help"}),
+        json!({"mode":"base","base":"missing"}),
+        json!({"command":"push"}),
+    ] {
+        let mut args = bad;
+        args["directory"] = json!(dir);
+        c.reject("repo_diff", args);
+    }
+    for path in [Path::new("."), dir.parent().unwrap(), &dir.join(".git")] {
+        c.reject("repo_inspect", json!({"directory":path}));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.parent().unwrap(), dir.join("escape")).unwrap();
+        c.reject("repo_inspect", json!({"directory":dir.join("escape")}));
+    }
+}
+
+#[test]
+fn linked_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    git(dir, &["commit", "--allow-empty", "-m", "fixture"]);
+    git(dir, &["worktree", "add", "--detach", "linked"]);
+    let linked = dir.join("linked");
+    let mut c = Client::new(&linked);
+    let state = c.ok("repo_inspect", json!({"directory":linked}));
+    assert!(state["branch"].is_null());
+    assert!(state["head"].is_string());
+    c.reject("repo_inspect", json!({"directory":dir}));
+}

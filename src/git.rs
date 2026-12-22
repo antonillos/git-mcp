@@ -1,0 +1,277 @@
+use rmcp::schemars::{self, JsonSchema};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command};
+
+type Result<T> = std::result::Result<T, String>;
+const LIMIT: usize = 65536;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Inspect {
+    directory: PathBuf,
+    base: Option<String>,
+    #[serde(default)]
+    summary: bool,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Unstaged,
+    Staged,
+    Base,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Format {
+    #[default]
+    Stat,
+    Patch,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Diff {
+    directory: PathBuf,
+    #[serde(default)]
+    mode: Mode,
+    base: Option<String>,
+    #[serde(default)]
+    format: Format,
+    #[serde(default)]
+    paths: Vec<PathBuf>,
+    max_bytes: Option<usize>,
+}
+
+struct Repo(PathBuf);
+
+impl Repo {
+    async fn open(roots: &[PathBuf], directory: &Path) -> Result<Self> {
+        if !directory.is_absolute() {
+            return Err("Use an absolute directory".into());
+        }
+        let path = directory.canonicalize().map_err(|_| "Invalid directory")?;
+        if !roots.iter().any(|root| path.starts_with(root)) {
+            return Err("Outside allowed roots".into());
+        }
+        let repo = Self(path);
+        if !repo.0.join(".git").exists() {
+            return Err("Expected checkout root".into());
+        }
+        let top = repo.read(&["rev-parse", "--show-toplevel"]).await?;
+        if top.strip_suffix('\n').map(Path::new) != Some(repo.0.as_path()) {
+            return Err("Checkout mismatch".into());
+        }
+        Ok(repo)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.0)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "--no-pager",
+                "--no-optional-locks",
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.allow=never",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    async fn run(&self, args: &[&str], paths: &[PathBuf], limit: usize) -> Result<(Vec<u8>, bool)> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut child = self
+                .command(args)
+                .args(paths)
+                .spawn()
+                .map_err(|_| "Cannot start Git")?;
+            let mut bytes = Vec::new();
+            child
+                .stdout
+                .take()
+                .ok_or("Missing stdout")?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| "Git read failed")?;
+            if bytes.len() > limit {
+                bytes.truncate(limit);
+                let _ = child.kill().await;
+                return Ok((bytes, true));
+            }
+            if !child.wait().await.map_err(|_| "Git wait failed")?.success() {
+                return Err("Git operation failed".into());
+            }
+            Ok((bytes, false))
+        })
+        .await
+        .map_err(|_| "Git timed out")?
+    }
+
+    async fn read(&self, args: &[&str]) -> Result<String> {
+        let (bytes, truncated) = self.run(args, &[], 4194304).await?;
+        if truncated {
+            return Err("Metadata exceeds 4 MiB".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "Expected UTF-8 metadata".into())
+    }
+
+    async fn resolve(&self, name: &str) -> Result<String> {
+        if name.is_empty()
+            || name.len() > 256
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        {
+            return Err("Expected a commit ID or ref name".into());
+        }
+        let oid = self
+            .read(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{name}^{{commit}}"),
+            ])
+            .await?;
+        Ok(oid.trim().to_owned())
+    }
+}
+
+const FLAGS: &[&str] = &[
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+    "--no-renames",
+];
+
+pub async fn diff(roots: &[PathBuf], d: Diff) -> Result<Value> {
+    let repo = Repo::open(roots, &d.directory).await?;
+    let limit = d.max_bytes.unwrap_or(16384);
+    if !(1..=LIMIT).contains(&limit) {
+        return Err("Expected 1..65536 bytes".into());
+    }
+    validate_paths(&d.paths)?;
+    let mut args = FLAGS.to_vec();
+    let target = comparison(&repo, d.mode, d.base).await?;
+    args.extend(target.as_deref());
+    args.push(match d.format {
+        Format::Stat => "--stat",
+        Format::Patch => "--patch",
+    });
+    args.push("--");
+    let (bytes, truncated) = repo.run(&args, &d.paths, limit).await?;
+    Ok(json!({"output":String::from_utf8_lossy(&bytes),"bytes":bytes.len(),"truncated":truncated}))
+}
+
+async fn comparison(repo: &Repo, mode: Mode, base: Option<String>) -> Result<Option<String>> {
+    match (mode, base) {
+        (Mode::Unstaged, None) => Ok(None),
+        (Mode::Staged, None) => Ok(Some("--cached".into())),
+        (Mode::Base, Some(name)) => repo.resolve(&name).await.map(Some),
+        _ => Err("The base parameter is required exclusively in base mode".into()),
+    }
+}
+
+fn validate_paths(paths: &[PathBuf]) -> Result<()> {
+    if paths.len() > 64
+        || paths.iter().any(|p| {
+            p.as_os_str().is_empty()
+                || p.as_os_str().len() > 4096
+                || p.components().any(|c| !matches!(c, Component::Normal(_)))
+        })
+    {
+        return Err("Use up to 64 relative literal paths without traversal".into());
+    }
+    Ok(())
+}
+
+pub async fn inspect(roots: &[PathBuf], i: Inspect) -> Result<Value> {
+    let repo = Repo::open(roots, &i.directory).await?;
+    let raw = repo
+        .read(&[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "-uall",
+            "-z",
+        ])
+        .await?;
+    let mut result = status(&raw);
+    result["directory"] = json!(repo.0);
+    if let Some(base) = i.base {
+        result["base"] = json!(repo.resolve(&base).await?)
+    }
+    if i.summary {
+        result["unstaged_stat"] = json!(shortstat(&repo, false).await?);
+        result["staged_stat"] = json!(shortstat(&repo, true).await?);
+    }
+    Ok(result)
+}
+
+async fn shortstat(repo: &Repo, staged: bool) -> Result<String> {
+    let mut args = FLAGS.to_vec();
+    if staged {
+        args.push("--cached")
+    }
+    args.extend(["--shortstat", "--"]);
+    Ok(repo.read(&args).await?.trim().to_owned())
+}
+
+fn status(raw: &str) -> Value {
+    let mut head = None;
+    let mut branch = None;
+    let mut counts = [0usize; 5];
+    for line in raw.split_terminator('\0') {
+        if let Some(v) = line.strip_prefix("# branch.oid ") {
+            head = Some(v).filter(|s| *s != "(initial)")
+        } else if let Some(v) = line.strip_prefix("# branch.head ") {
+            branch = Some(v).filter(|s| *s != "(detached)")
+        } else {
+            count(line.as_bytes(), &mut counts);
+        }
+    }
+    let [changed, staged, unstaged, untracked, conflicts] = counts;
+    json!({"head":head,"branch":branch,"base":null,"status":{"changed":changed,"staged":staged,"unstaged":unstaged,"untracked":untracked,"conflicts":conflicts}})
+}
+
+fn count(line: &[u8], counts: &mut [usize; 5]) {
+    match line {
+        [b'1', b' ', x, y, ..] => {
+            counts[1] += usize::from(*x != b'.');
+            counts[2] += usize::from(*y != b'.')
+        }
+        [b'?', ..] => counts[3] += 1,
+        [b'u', ..] => counts[4] += 1,
+        _ => return,
+    }
+    counts[0] += 1;
+}

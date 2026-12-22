@@ -1,0 +1,47 @@
+name: Verify
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo install cargo-deny --version 0.19.9 --locked
+      - name: Check locked dependency versions and sources
+        run: cargo deny --locked check bans sources
+      - name: Check RustSec advisories and warnings
+        run: cargo audit --deny warnings
+
+  crap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup component add llvm-tools-preview rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo install cargo-llvm-cov --version 0.9.2 --locked
+      - run: cargo install cargo-crap --version 0.4.3 --locked
+      - name: Measure coverage and complexity
+        run: |
+          mkdir -p target/crap
+          cargo llvm-cov --locked --all-targets --lcov --output-path target/crap/coverage.lcov
+          cargo crap --path . --lcov target/crap/coverage.lcov --exclude '**/*_tests.rs' --threshold 8 --format json --output target/crap/report.json || test "$?" -eq 1
+      - name: Enforce CRAP budget
+        run: |
+          jq -e '.threshold == 8 and .max_warnings.rust == 0' tools/crap/baseline.json
+          jq -e '(.entries | type == "array" and length > 0) and all(.entries[]; (.crap | type == "number") and .crap <= 8)' target/crap/report.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: crap-report
+          path: target/crap/report.json
