@@ -49,20 +49,8 @@ impl<'de, T: serde::de::DeserializeOwned> serde::Deserialize<'de> for Checked<T>
     }
 }
 
-fn failure(message: String) -> CallToolResult {
-    let code = match message.split(':').next().unwrap_or_default() {
-        "git_failed" | "checkout_probe" | "git_spawn_failed" | "git_wait_failed" => "git_error",
-        "root_not_allowed" => "root_not_allowed",
-        "invalid_checkout" | "Invalid directory" | "Checkout mismatch" => "invalid_checkout",
-        "Git timed out" => "timeout",
-        "Metadata exceeds 4 MiB"
-        | "Expected UTF-8 metadata"
-        | "Git read failed"
-        | "Missing stdout" => "internal_error",
-        _ => "invalid_params",
-    };
-    let mut result =
-        CallToolResult::structured(serde_json::json!({"error":{"code":code,"message":message}}));
+fn failure(error: git::ToolError) -> CallToolResult {
+    let mut result = CallToolResult::structured(serde_json::json!({"error": error}));
     result.is_error = Some(true);
     result
 }
@@ -82,9 +70,9 @@ impl Server {
         Parameters(Checked(input)): Parameters<Checked<RootRequest>>,
     ) -> CallToolResult {
         let Some(input) = input else {
-            return failure(
-                "invalid_params: check required fields, types and allowed values".into(),
-            );
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
         };
         let path = input.directory;
         if !path.is_absolute()
@@ -92,7 +80,9 @@ impl Server {
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
         {
-            return failure("invalid_params: Expected an absolute path without traversal".into());
+            return failure(git::ToolError::InvalidParams(
+                "Expected an absolute path without traversal",
+            ));
         }
         CallToolResult::structured(serde_json::json!({
             "status":"approval_required",
@@ -115,9 +105,9 @@ impl Server {
         Parameters(Checked(input)): Parameters<Checked<Inspect>>,
     ) -> CallToolResult {
         let Some(input) = input else {
-            return failure(
-                "invalid_params: check required fields, types and allowed values".into(),
-            );
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
         };
         git::inspect(&self.roots, input)
             .await
@@ -138,9 +128,9 @@ impl Server {
         Parameters(Checked(input)): Parameters<Checked<Diff>>,
     ) -> CallToolResult {
         let Some(input) = input else {
-            return failure(
-                "invalid_params: check required fields, types and allowed values".into(),
-            );
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
         };
         git::diff(&self.roots, input)
             .await

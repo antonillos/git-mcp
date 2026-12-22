@@ -8,7 +8,18 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
-type Result<T> = std::result::Result<T, String>;
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+pub enum ToolError {
+    InvalidParams(&'static str),
+    InvalidCheckout(&'static str),
+    RootNotAllowed(&'static str),
+    GitError(String),
+    Timeout(&'static str),
+    InternalError(&'static str),
+}
+
+type Result<T> = std::result::Result<T, ToolError>;
 const LIMIT: usize = 65536;
 
 #[derive(Deserialize, JsonSchema)]
@@ -62,22 +73,21 @@ struct Repo(PathBuf);
 impl Repo {
     async fn open(roots: &[PathBuf], directory: &Path) -> Result<Self> {
         if !directory.is_absolute() {
-            return Err("Use an absolute directory".into());
+            return Err(ToolError::InvalidParams("Use an absolute directory"));
         }
-        let path = directory.canonicalize().map_err(|_| "Invalid directory")?;
+        let path = directory
+            .canonicalize()
+            .map_err(|_| ToolError::InvalidCheckout("Invalid directory"))?;
         if !roots.iter().any(|root| path.starts_with(root)) {
-            return Err("root_not_allowed: request repo_root_plan".into());
+            return Err(ToolError::RootNotAllowed("request repo_root_plan"));
         }
         let repo = Self(path);
         if !repo.0.join(".git").exists() {
-            return Err("invalid_checkout: expected checkout root".into());
+            return Err(ToolError::InvalidCheckout("expected checkout root"));
         }
-        let top = repo
-            .read(&["rev-parse", "--show-toplevel"])
-            .await
-            .map_err(|error| format!("checkout_probe: {error}"))?;
+        let top = repo.read(&["rev-parse", "--show-toplevel"]).await?;
         if top.strip_suffix('\n').map(Path::new) != Some(repo.0.as_path()) {
-            return Err("Checkout mismatch".into());
+            return Err(ToolError::InvalidCheckout("Checkout mismatch"));
         }
         Ok(repo)
     }
@@ -120,35 +130,38 @@ impl Repo {
 
     async fn run(&self, args: &[&str], paths: &[PathBuf], limit: usize) -> Result<(Vec<u8>, bool)> {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let mut child = self
-                .command(args)
-                .args(paths)
-                .spawn()
-                .map_err(|e| format!("git_spawn_failed: {:?}", e.kind()))?;
+            let mut child = self.command(args).args(paths).spawn().map_err(|e| {
+                ToolError::GitError(format!("Could not start Git ({:?})", e.kind()))
+            })?;
             let mut bytes = read_stdout(&mut child, limit).await?;
             if bytes.len() > limit {
                 bytes.truncate(limit);
                 let _ = child.kill().await;
                 return Ok((bytes, true));
             }
-            let status = child.wait().await.map_err(|_| "git_wait_failed")?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| ToolError::GitError("Could not wait for Git".into()))?;
             if !status.success() {
                 let operation = args[0];
                 let code = status.code().unwrap_or(-1);
-                return Err(format!("git_failed: {operation} (exit {code})"));
+                return Err(ToolError::GitError(format!(
+                    "Git {operation} failed (exit {code})"
+                )));
             }
             Ok((bytes, false))
         })
         .await
-        .map_err(|_| "Git timed out")?
+        .map_err(|_| ToolError::Timeout("Git timed out"))?
     }
 
     async fn read(&self, args: &[&str]) -> Result<String> {
         let (bytes, truncated) = self.run(args, &[], 4194304).await?;
         if truncated {
-            return Err("Metadata exceeds 4 MiB".into());
+            return Err(ToolError::InternalError("Metadata exceeds 4 MiB"));
         }
-        String::from_utf8(bytes).map_err(|_| "Expected UTF-8 metadata".into())
+        String::from_utf8(bytes).map_err(|_| ToolError::InternalError("Expected UTF-8 metadata"))
     }
 
     async fn resolve(&self, name: &str) -> Result<String> {
@@ -159,7 +172,7 @@ impl Repo {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
         {
-            return Err("Expected a commit ID or ref name".into());
+            return Err(ToolError::InvalidParams("Expected a commit ID or ref name"));
         }
         let oid = self
             .read(&[
@@ -178,11 +191,11 @@ async fn read_stdout(child: &mut tokio::process::Child, limit: usize) -> Result<
     child
         .stdout
         .take()
-        .ok_or("Missing stdout")?
+        .ok_or(ToolError::InternalError("Missing stdout"))?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|_| "Git read failed")?;
+        .map_err(|_| ToolError::InternalError("Git read failed"))?;
     Ok(bytes)
 }
 
@@ -199,7 +212,7 @@ fn validate_diff(d: &Diff) -> Result<usize> {
     validate_comparison(&d.mode, d.base.as_deref())?;
     let limit = d.max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
-        return Err("Expected 1..65536 bytes".into());
+        return Err(ToolError::InvalidParams("Expected 1..65536 bytes"));
     }
     validate_paths(&d.paths)?;
     Ok(limit)
@@ -230,11 +243,13 @@ async fn comparison(repo: &Repo, mode: Mode, base: Option<String>) -> Result<Opt
 
 fn validate_comparison(mode: &Mode, base: Option<&str>) -> Result<()> {
     match (mode, base) {
-        (Mode::Base, None | Some("")) => {
-            Err("invalid_params: mode 'base' requires a non-empty base ref or commit ID".into())
-        }
+        (Mode::Base, None | Some("")) => Err(ToolError::InvalidParams(
+            "mode 'base' requires a non-empty base ref or commit ID",
+        )),
         (Mode::Base, Some(_)) | (_, None) => Ok(()),
-        (_, Some(_)) => Err("invalid_params: remove base or set mode to 'base'".into()),
+        (_, Some(_)) => Err(ToolError::InvalidParams(
+            "remove base or set mode to 'base'",
+        )),
     }
 }
 
@@ -246,7 +261,9 @@ fn validate_paths(paths: &[PathBuf]) -> Result<()> {
                 || p.components().any(|c| !matches!(c, Component::Normal(_)))
         })
     {
-        return Err("Use up to 64 relative literal paths without traversal".into());
+        return Err(ToolError::InvalidParams(
+            "Use up to 64 relative literal paths without traversal",
+        ));
     }
     Ok(())
 }

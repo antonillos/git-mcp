@@ -180,7 +180,7 @@ fn comparison_errors() {
         assert_eq!(error["code"], "invalid_params");
         let message = error["message"].as_str().unwrap();
         assert!(
-            message.contains("invalid_params") && message.contains(hint),
+            !message.contains("invalid_params") && message.contains(hint),
             "{message}"
         );
     }
@@ -207,8 +207,15 @@ fn boundaries() {
         args["directory"] = json!(dir);
         c.reject("repo_diff", args);
     }
-    for path in [Path::new("."), dir.parent().unwrap(), &dir.join(".git")] {
-        c.reject("repo_inspect", json!({"directory":path}));
+    for (path, code) in [
+        (Path::new("."), "invalid_params"),
+        (dir.parent().unwrap(), "root_not_allowed"),
+        (&dir.join(".git"), "invalid_checkout"),
+    ] {
+        let reply = c.call("repo_inspect", json!({"directory":path}));
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], code);
+        assert!(!error["message"].as_str().unwrap().contains(code));
     }
     #[cfg(unix)]
     {
