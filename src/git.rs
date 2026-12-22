@@ -39,10 +39,16 @@ enum Format {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"required":["mode"],"properties":{"mode":{"const":"base"}}},
+    "then" = {"required":["base"],"properties":{"base":{"type":"string","minLength":1}}},
+    "else" = {"properties":{"base":{"type":"null"}}}
+))]
 pub struct Diff {
     directory: PathBuf,
     #[serde(default)]
     mode: Mode,
+    /// Required for base mode. Omit for staged and unstaged comparisons.
     base: Option<String>,
     #[serde(default)]
     format: Format,
@@ -189,13 +195,19 @@ const FLAGS: &[&str] = &[
     "--no-renames",
 ];
 
-pub async fn diff(roots: &[PathBuf], d: Diff) -> Result<Value> {
-    let repo = Repo::open(roots, &d.directory).await?;
+fn validate_diff(d: &Diff) -> Result<usize> {
+    validate_comparison(&d.mode, d.base.as_deref())?;
     let limit = d.max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
         return Err("Expected 1..65536 bytes".into());
     }
     validate_paths(&d.paths)?;
+    Ok(limit)
+}
+
+pub async fn diff(roots: &[PathBuf], d: Diff) -> Result<Value> {
+    let limit = validate_diff(&d)?;
+    let repo = Repo::open(roots, &d.directory).await?;
     let mut args = FLAGS.to_vec();
     let target = comparison(&repo, d.mode, d.base).await?;
     args.extend(target.as_deref());
@@ -209,11 +221,20 @@ pub async fn diff(roots: &[PathBuf], d: Diff) -> Result<Value> {
 }
 
 async fn comparison(repo: &Repo, mode: Mode, base: Option<String>) -> Result<Option<String>> {
+    match base {
+        Some(name) => repo.resolve(&name).await.map(Some),
+        None if matches!(mode, Mode::Staged) => Ok(Some("--cached".into())),
+        None => Ok(None),
+    }
+}
+
+fn validate_comparison(mode: &Mode, base: Option<&str>) -> Result<()> {
     match (mode, base) {
-        (Mode::Unstaged, None) => Ok(None),
-        (Mode::Staged, None) => Ok(Some("--cached".into())),
-        (Mode::Base, Some(name)) => repo.resolve(&name).await.map(Some),
-        _ => Err("The base parameter is required exclusively in base mode".into()),
+        (Mode::Base, None | Some("")) => {
+            Err("invalid_params: mode 'base' requires a non-empty base ref or commit ID".into())
+        }
+        (Mode::Base, Some(_)) | (_, None) => Ok(()),
+        (_, Some(_)) => Err("invalid_params: remove base or set mode to 'base'".into()),
     }
 }
 
@@ -268,18 +289,20 @@ async fn shortstat(repo: &Repo, staged: bool) -> Result<String> {
 fn status(raw: &str) -> Value {
     let mut head = None;
     let mut branch = None;
+    let mut detached = false;
     let mut counts = [0usize; 5];
     for line in raw.split_terminator('\0') {
         if let Some(v) = line.strip_prefix("# branch.oid ") {
             head = Some(v).filter(|s| *s != "(initial)")
         } else if let Some(v) = line.strip_prefix("# branch.head ") {
-            branch = Some(v).filter(|s| *s != "(detached)")
+            detached = v == "(detached)";
+            branch = (!detached).then_some(v)
         } else {
             count(line.as_bytes(), &mut counts);
         }
     }
     let [changed, staged, unstaged, untracked, conflicts] = counts;
-    json!({"head":head,"branch":branch,"base":null,"status":{"changed":changed,"staged":staged,"unstaged":unstaged,"untracked":untracked,"conflicts":conflicts}})
+    json!({"head":head,"branch":branch,"detached":detached,"base":null,"status":{"changed":changed,"staged":staged,"unstaged":unstaged,"untracked":untracked,"conflicts":conflicts}})
 }
 
 fn count(line: &[u8], counts: &mut [usize; 5]) {

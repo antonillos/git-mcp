@@ -76,6 +76,9 @@ impl Client {
     }
     fn reject(&mut self, name: &str, args: Value) {
         let r = self.call(name, args);
+        if r["result"]["isError"] == true {
+            assert!(r["result"]["structuredContent"]["error"]["code"].is_string());
+        }
         assert!(
             r["error"].is_object() || r["result"]["isError"] == true,
             "{r}"
@@ -92,6 +95,10 @@ fn inspect_and_compare() {
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 3);
+    let schema = &tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["inputSchema"];
+    assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
+    assert_eq!(schema["then"]["required"], json!(["base"]));
+    assert_eq!(schema["else"]["properties"]["base"]["type"], "null");
     let plan = c.ok("repo_root_plan", json!({"directory":dir.parent().unwrap()}));
     assert_eq!(plan["status"], "approval_required");
     c.reject("repo_inspect", json!({"directory":dir.parent().unwrap()}));
@@ -104,6 +111,7 @@ fn inspect_and_compare() {
     let args = json!({"directory":dir});
     let empty = c.ok("repo_inspect", args.clone());
     assert_eq!(empty["branch"], "main");
+    assert_eq!(empty["detached"], false);
     assert!(empty["head"].is_null());
     let file = dir.join("a");
     fs::write(&file, "first\n").unwrap();
@@ -154,6 +162,31 @@ fn inspect_and_compare() {
 }
 
 #[test]
+fn comparison_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = Client::new(tmp.path());
+    for (mode, base, hint) in [
+        ("base", None, "requires"),
+        ("base", Some(""), "requires"),
+        ("staged", Some("HEAD"), "remove base"),
+        ("unstaged", Some("HEAD"), "remove base"),
+    ] {
+        let reply = c.call(
+            "repo_diff",
+            json!({"directory":tmp.path(),"mode":mode,"base":base}),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_params");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("invalid_params") && message.contains(hint),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn boundaries() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -195,6 +228,7 @@ fn linked_worktree() {
     let mut c = Client::new(&linked);
     let state = c.ok("repo_inspect", json!({"directory":linked}));
     assert!(state["branch"].is_null());
+    assert_eq!(state["detached"], true);
     assert!(state["head"].is_string());
     c.reject("repo_inspect", json!({"directory":dir}));
 }

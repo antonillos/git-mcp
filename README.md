@@ -74,6 +74,17 @@ bytes are replaced in diffs. Narrow paths for incomplete output. Metadata
 must be UTF-8 and fit 4 MiB. Each Git process has a 15 second timeout.
 Multiple commands do not form an atomic snapshot.
 
+The `detached` flag is true only for detached HEAD. A new branch without
+commits has a null HEAD and `detached: false`. In `repo_diff`, base mode
+requires a non-empty reference. Other modes accept omission or null.
+Invalid combinations return an MCP tool error with an `invalid_params`
+message and a correction. Client cancellation can end a request before a
+tool result arrives.
+
+All tool results expose JSON in `structuredContent`. Tool failures set
+`isError: true` and provide `error.code` and `error.message`. Invalid RPC
+requests may instead produce a JSON-RPC error before tool dispatch.
+
 ## Trust boundary
 
 Register only trusted repositories, including their Git configuration,
