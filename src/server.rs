@@ -137,6 +137,29 @@ impl Server {
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
     }
+
+    #[tool(
+        description = "Check tracked changes for whitespace errors and conflict markers. Defaults to unstaged.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn git_diff_check(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<git::Check>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        git::check(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
 }
 
 #[tool_handler]

@@ -68,6 +68,62 @@ pub struct Diff {
     max_bytes: Option<usize>,
 }
 
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum CheckMode {
+    #[default]
+    Unstaged,
+    Staged,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    directory: PathBuf,
+    #[serde(default)]
+    mode: CheckMode,
+    #[serde(default)]
+    paths: Vec<PathBuf>,
+    max_bytes: Option<usize>,
+}
+
+pub async fn check(roots: &[PathBuf], input: Check) -> Result<Value> {
+    let limit = output_limit(input.max_bytes, &input.paths)?;
+    let repo = Repo::open(roots, &input.directory).await?;
+    let mut args = FLAGS.to_vec();
+    if matches!(input.mode, CheckMode::Staged) {
+        args.push("--cached");
+    }
+    args.extend(["--check", "--"]);
+    let (bytes, truncated) = repo.run(&args, &input.paths, limit).await?;
+    let output = String::from_utf8_lossy(&bytes);
+    let mut diagnostics = Vec::new();
+    let mut lines = output.split_inclusive('\n');
+    while let Some(header) = lines.next() {
+        let Some(header) = header.strip_suffix('\n') else {
+            break;
+        };
+        let diagnostic = parse_diagnostic(header)?;
+        // Only inline whitespace errors include an echoed source line.
+        if !matches!(
+            diagnostic["message"].as_str(),
+            Some("leftover conflict marker" | "new blank line at EOF.")
+        ) {
+            lines.next();
+        }
+        diagnostics.push(diagnostic);
+    }
+    Ok(json!({"clean":bytes.is_empty(),"diagnostics":diagnostics,"truncated":truncated}))
+}
+
+fn parse_diagnostic(header: &str) -> Result<Value> {
+    let invalid = || ToolError::InternalError("Unexpected Git check output");
+    let (location, message) = header.rsplit_once(": ").ok_or_else(invalid)?;
+    let (path, number) = location.rsplit_once(':').ok_or_else(invalid)?;
+    let line = number.parse::<usize>().map_err(|_| invalid())?;
+    Ok(json!({"path":path,"line":line,"message":message}))
+}
+
 struct Repo(PathBuf);
 
 impl Repo {
@@ -143,13 +199,7 @@ impl Repo {
                 .wait()
                 .await
                 .map_err(|_| ToolError::GitError("Could not wait for Git".into()))?;
-            if !status.success() {
-                let operation = args[0];
-                let code = status.code().unwrap_or(-1);
-                return Err(ToolError::GitError(format!(
-                    "Git {operation} failed (exit {code})"
-                )));
-            }
+            validate_exit(args, status, &bytes)?;
             Ok((bytes, false))
         })
         .await
@@ -186,6 +236,18 @@ impl Repo {
     }
 }
 
+fn validate_exit(args: &[&str], status: std::process::ExitStatus, bytes: &[u8]) -> Result<()> {
+    let code = status.code().unwrap_or(-1);
+    // diff --check exits with 2 when it reports findings.
+    if status.success() || (code == 2 && args.contains(&"--check") && !bytes.is_empty()) {
+        return Ok(());
+    }
+    let operation = args[0];
+    Err(ToolError::GitError(format!(
+        "Git {operation} failed (exit {code})"
+    )))
+}
+
 async fn read_stdout(child: &mut tokio::process::Child, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     child
@@ -210,11 +272,15 @@ const FLAGS: &[&str] = &[
 
 fn validate_diff(d: &Diff) -> Result<usize> {
     validate_comparison(&d.mode, d.base.as_deref())?;
-    let limit = d.max_bytes.unwrap_or(16384);
+    output_limit(d.max_bytes, &d.paths)
+}
+
+fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf]) -> Result<usize> {
+    let limit = max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
         return Err(ToolError::InvalidParams("Expected 1..65536 bytes"));
     }
-    validate_paths(&d.paths)?;
+    validate_paths(paths)?;
     Ok(limit)
 }
 

@@ -94,7 +94,7 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     let schema = &tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["inputSchema"];
     assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
     assert_eq!(schema["then"]["required"], json!(["base"]));
@@ -225,6 +225,49 @@ fn boundaries() {
 }
 
 #[test]
+fn check_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    let file = dir.join("a:b");
+    fs::write(&file, "private text  \n").unwrap();
+    git(dir, &["add", "a:b"]);
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let mut c = Client::new(dir);
+    let check = "git_diff_check";
+    assert_eq!(c.ok(check, json!({"directory":dir}))["clean"], true);
+    fs::write(&file, "<<<<<<< ours\nmore  \n").unwrap();
+    let staged = c.ok(check, json!({"directory":dir,"mode":"staged"}));
+    assert_eq!(staged["clean"], false);
+    assert_eq!(staged["diagnostics"][0]["path"], "a:b");
+    assert_eq!(staged["diagnostics"][0]["line"], 1);
+    assert!(!staged.to_string().contains("private text"));
+    let result = c.ok(check, json!({"directory":dir,"paths":["a:b"]}));
+    assert_eq!(
+        result["diagnostics"][0]["message"],
+        "leftover conflict marker"
+    );
+    assert_eq!(result["diagnostics"][1]["line"], 2);
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+    fs::write(&file, "text\n\n").unwrap();
+    fs::write(dir.join("b"), "second  \n").unwrap();
+    git(dir, &["add", "a:b", "b"]);
+    let both = c.ok(check, json!({"directory":dir,"mode":"staged"}));
+    assert_eq!(both["diagnostics"][1]["path"], "b");
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    fs::write(&file, "bad  \n").unwrap();
+    let cut = c.ok(check, json!({"directory":dir,"max_bytes":1}));
+    assert_eq!(cut["truncated"], true);
+    assert_eq!(cut["clean"], false);
+    assert_eq!(cut["diagnostics"], json!([]));
+    c.reject(check, json!({"directory":dir,"mode":"base"}));
+    c.reject(check, json!({"directory":dir,"paths":["../a"]}));
+    c.reject(check, json!({"directory":dir,"max_bytes":0}));
+    c.reject(check, json!({"directory":dir,"args":["--exit-code"]}));
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
 fn linked_worktree() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -233,6 +276,9 @@ fn linked_worktree() {
     git(dir, &["worktree", "add", "--detach", "linked"]);
     let linked = dir.join("linked");
     let mut c = Client::new(&linked);
+    let check = "git_diff_check";
+    assert_eq!(c.ok(check, json!({"directory":linked}))["clean"], true);
+    c.reject(check, json!({"directory":dir}));
     let state = c.ok("repo_inspect", json!({"directory":linked}));
     assert!(state["branch"].is_null());
     assert_eq!(state["detached"], true);

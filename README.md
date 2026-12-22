@@ -43,7 +43,7 @@ args = ["--root", "/absolute/checkout"]
 
 ## Tools
 
-Both tools require the absolute checkout top level as `directory`.
+All three repository tools require the absolute checkout top level as `directory`.
 A configured parent grants access to all trusted checkouts beneath it.
 A linked worktree may share Git metadata outside that directory.
 
@@ -73,6 +73,13 @@ Output includes text, raw byte count and truncated. The default cap is
 bytes are replaced in diffs. Narrow paths for incomplete output. Metadata
 must be UTF-8 and fit 4 MiB. Each Git process has a 15 second timeout.
 Multiple commands do not form an atomic snapshot.
+
+Use `git_diff_check` for whitespace errors and leftover conflict markers.
+Pass `directory`, optional literal `paths`, and `mode` set to `unstaged`
+(default) or `staged`. The same `max_bytes` cap applies to raw Git output,
+including source lines that are discarded. The result contains `clean`,
+`truncated` and `diagnostics` with Git-formatted `path`, one-based `line`
+and `message`. Narrow paths if truncated, even if diagnostics is empty.
 
 The `detached` flag is true only for detached HEAD. A new branch without
 commits has a null HEAD and `detached: false`. In `repo_diff`, base mode
