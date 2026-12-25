@@ -3,6 +3,7 @@ use super::{
     fetch_response, parse_refspec, parse_remote_lines, remote_entries, scp_host, strip_credentials,
     valid_branch, valid_host_name, valid_ref_component, valid_refspec_destination,
     valid_remote_name, valid_ssh_authority, valid_ssh_user, valid_url,
+    validate_configured_spec_text,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -232,14 +233,28 @@ fn builds_credential_free_remote_entries() {
     assert_eq!(entries[0]["name"], "origin");
     assert_eq!(entries[0]["fetch_url"], "https://example.com/r.git");
     let long = ("r\thttps://example.com/x (fetch)\n").repeat(70);
-    let text = char::default();
-    void(text);
     assert!(remote_entries(&long).is_err());
     let empty = "";
     assert_eq!(
         remote_entries(empty).unwrap(),
         Vec::<serde_json::Value>::new()
     );
+}
+
+#[test]
+fn validates_configured_fetch_refspec_text() {
+    use super::validate_configured_spec_text;
+    assert!(validate_configured_spec_text("").is_ok());
+    assert!(validate_configured_spec_text("+refs/heads/*:refs/remotes/upstream/*\n").is_ok());
+    assert!(validate_configured_spec_text("refs/heads/main:refs/remotes/up/main\n").is_ok());
+    assert!(validate_configured_spec_text("+refs/heads/*:refs/heads/evil\n").is_err());
+    assert!(
+        validate_configured_spec_text(
+            "refs/heads/*:refs/remotes/upstream/*\nrefs/tags/*:refs/tags/*\n"
+        )
+        .is_err()
+    );
+    assert!(validate_configured_spec_text("+refs/heads/*:refs/remotes/upstream/*\n").is_ok());
 }
 
 #[test]
@@ -269,8 +284,6 @@ fn builds_fetch_response_summary() {
     assert_eq!(url_response["source"]["url"], "https://example.com/r.git");
     assert!(url_response["fetch_head"].is_null());
 }
-
-fn void(_v: char) {}
 
 #[test]
 fn counts_completed_conflict_hunks() {

@@ -231,6 +231,50 @@ fn parse_refspec(raw: &str) -> Result<Refspec> {
     }
 }
 
+/// The destination of a configured fetch refspec: like an explicit refspec
+/// destination but with one glob wildcard component allowed per level,
+/// matching how Git writes default remote fetch specs.
+fn valid_configured_destination(dst: &str) -> bool {
+    dst.len() <= 512
+        && dst.strip_prefix("refs/remotes/").is_some_and(|rest| {
+            rest.split('/').all(|component| {
+                component == "*" || (!component.contains('*') && valid_ref_component(component))
+            })
+        })
+}
+
+/// Validate every configured refspec of a remote before a plain fetch.
+/// A plain fetch applies these refspecs inside Git, so each destination
+/// must stay under refs/remotes for the tool to remain worktree-ref
+/// read-only, whatever the repository's configuration says. Sources are
+/// not written and only need bounding; a source-only spec updates
+/// FETCH_HEAD alone and is harmless.
+async fn validate_configured_refspecs(repo: &Repo, remote: &str) -> Result<()> {
+    let text = repo
+        .read(&["config", "--get-all", &format!("remote.{remote}.fetch")])
+        .await
+        .unwrap_or_default();
+    validate_configured_spec_text(&text)
+}
+
+/// Classify a remote's configured fetch refspec text; exported for tests.
+fn validate_configured_spec_text(text: &str) -> Result<()> {
+    for line in text.lines() {
+        let spec = line.trim().strip_prefix('+').unwrap_or(line.trim());
+        if spec.is_empty() || spec.len() > 1024 {
+            continue;
+        }
+        if let Some((_, dst)) = spec.split_once(':')
+            && !valid_configured_destination(dst)
+        {
+            return Err(ToolError::InvalidDestination(
+                "Remote has a configured fetch refspec outside refs/remotes".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn remote_list(roots: &[PathBuf], input: Remotes) -> Result<Value> {
     let repo = Repo::open(roots, &input.directory).await?;
     let text = repo.read(&["remote", "--verbose"]).await?;
@@ -327,6 +371,11 @@ fn fetch_source(input: &Fetch) -> Result<Source> {
 pub async fn fetch(roots: &[PathBuf], input: Fetch) -> Result<Value> {
     let (source, spec) = fetch_request(&input)?;
     let repo = Repo::open(roots, &input.directory).await?;
+    // A plain fetch applies the remote's configured refspecs; every one of
+    // them must also write below refs/remotes to keep the tool read-only.
+    if let (Source::Remote(name), None) = (&source, spec.as_ref()) {
+        validate_configured_refspecs(&repo, name).await?;
+    }
     let before = snapshot(&repo, &source, spec.as_ref()).await?;
     run_fetch(&repo, &source, spec.as_ref()).await?;
     let after = snapshot(&repo, &source, spec.as_ref()).await?;

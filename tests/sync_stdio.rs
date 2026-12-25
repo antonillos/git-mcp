@@ -322,6 +322,26 @@ fn fetch_updates_only_tracking_refs_and_preserves_the_index() {
         "repo_fetch",
         json!({"directory":dir,"remote":"upstream","url":donor_url}),
     );
+    // A plain fetch refuses remotes whose configured refspecs write outside
+    // refs/remotes, whatever the repository configuration says.
+    git(
+        &dir,
+        &[
+            "config",
+            "remote.upstream.fetch",
+            "+refs/heads/*:refs/heads/evil",
+        ],
+    );
+    c.reject("repo_fetch", json!({"directory":dir,"remote":"upstream"}));
+    git(
+        &dir,
+        &[
+            "config",
+            "remote.upstream.fetch",
+            "+refs/heads/*:refs/remotes/upstream/*",
+        ],
+    );
+
     // A plain fetch of a named remote applies its configured refspec, including
     // the topic branch and possible HEAD symref.
     let plain = c.ok("repo_fetch", json!({"directory":dir,"remote":"upstream"}));
