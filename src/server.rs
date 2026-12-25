@@ -1,6 +1,5 @@
 use crate::git::delivery;
 use crate::git::{self, Diff, Inspect};
-use clap::Parser;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -11,9 +10,8 @@ use rmcp::{
 };
 use std::path::PathBuf;
 
-#[derive(Parser)]
-#[command(version)]
-struct Args {
+#[derive(clap::Args)]
+pub(crate) struct Args {
     /// Trusted checkout or parent directory. Repeat for additional roots.
     #[arg(long, required = true)]
     root: Vec<PathBuf>,
@@ -321,8 +319,7 @@ impl ServerHandler for Server {
     }
 }
 
-pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+pub(crate) async fn serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let roots = args
         .root
         .into_iter()

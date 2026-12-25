@@ -4,3 +4,14 @@ multiple-versions = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+[licenses]
+# New registration dependencies offer MIT; do not broaden the existing policy.
+exceptions = [
+    { name = "serde_spanned", allow = ["MIT"] },
+    { name = "toml_datetime", allow = ["MIT"] },
+    { name = "toml_edit", allow = ["MIT"] },
+    { name = "toml_parser", allow = ["MIT"] },
+    { name = "toml_writer", allow = ["MIT"] },
+    { name = "winnow", allow = ["MIT"] },
+]
