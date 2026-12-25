@@ -1,4 +1,5 @@
 pub mod delivery;
+pub mod pre_push;
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -126,23 +127,27 @@ fn parse_diagnostic(header: &str) -> Result<Value> {
     Ok(json!({"path":path,"line":line,"message":message}))
 }
 
+fn checkout_path(roots: &[PathBuf], directory: &Path) -> Result<PathBuf> {
+    if !directory.is_absolute() {
+        return Err(ToolError::InvalidParams("Use an absolute directory"));
+    }
+    let path = directory
+        .canonicalize()
+        .map_err(|_| ToolError::InvalidCheckout("Invalid directory"))?;
+    if !roots.iter().any(|root| path.starts_with(root)) {
+        return Err(ToolError::RootNotAllowed("request repo_root_plan"));
+    }
+    if !path.join(".git").exists() {
+        return Err(ToolError::InvalidCheckout("Expected checkout root"));
+    }
+    Ok(path)
+}
+
 struct Repo(PathBuf);
 
 impl Repo {
     async fn open(roots: &[PathBuf], directory: &Path) -> Result<Self> {
-        if !directory.is_absolute() {
-            return Err(ToolError::InvalidParams("Use an absolute directory"));
-        }
-        let path = directory
-            .canonicalize()
-            .map_err(|_| ToolError::InvalidCheckout("Invalid directory"))?;
-        if !roots.iter().any(|root| path.starts_with(root)) {
-            return Err(ToolError::RootNotAllowed("request repo_root_plan"));
-        }
-        let repo = Self(path);
-        if !repo.0.join(".git").exists() {
-            return Err(ToolError::InvalidCheckout("expected checkout root"));
-        }
+        let repo = Self(checkout_path(roots, directory)?);
         let top = repo.read(&["rev-parse", "--show-toplevel"]).await?;
         if top.strip_suffix('\n').map(Path::new) != Some(repo.0.as_path()) {
             return Err(ToolError::InvalidCheckout("Checkout mismatch"));

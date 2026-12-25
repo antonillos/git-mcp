@@ -23,6 +23,11 @@ enable them or expand their scope without authorization. Reuse valid
 authorization for the requested actions. Stage or unstage only selected
 literal paths with git_stage or git_unstage. Review the entire staged diff
 before git_commit. Verify the returned full ID with git_verify_commit.
+Before pushing, use git_pre_push_check with the absolute checkout or linked
+worktree root. The server trusts SSH Ed25519 keys supplied through repeated
+--pre-push-signer options. Verify the base against the intended destination
+and use the returned HEAD for the push. Check the SHA-256 fingerprint and
+report any failed signature. Use repo_inspect to check for working changes.
 For authorized pushes check git_remote_info with the expected owner/repo.
 Compare its login to the expected account. Pass that account, repository,
 current branch and reviewed signed commit ID to git_push. Stop on mismatch.

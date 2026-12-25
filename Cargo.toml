@@ -8,10 +8,17 @@ readme = "README.md"
 [dependencies]
 base64 = "0.22"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+ed25519-compact = { version = "2.6.1", default-features = false }
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
 rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-io", "schemars"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+ssh-key = { version = "0.7.1", features = ["sha2", "std"], default-features = false }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[patch.crates-io]
+gix-utils = { path = "vendor/gix-utils" }

@@ -54,6 +54,9 @@ impl Client {
                 .env("XDG_CONFIG_HOME", root)
                 .env("PATH", std::env::join_paths(paths).unwrap());
         }
+        Self::spawn(root, command)
+    }
+    fn spawn(root: &Path, mut command: Command) -> Self {
         let mut c = Self(
             command
                 .arg("--root")
@@ -114,6 +117,95 @@ impl Client {
 }
 
 #[test]
+fn pre_push_checks_linked_worktree_without_external_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["commit", "--allow-empty", "-m", "base"]);
+    git(dir, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    let linked = dir.join("linked");
+    git(dir, &["worktree", "add", "-b", "topic", "linked"]);
+    let key = dir.join("signer");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(dir, &["config", "gpg.format", "ssh"]);
+    git(dir, &["config", "user.signingkey", key.to_str().unwrap()]);
+    fs::create_dir(linked.join("dir")).unwrap();
+    fs::write(linked.join("dir/a"), "committed").unwrap();
+    git(&linked, &["add", "dir/a"]);
+    git(&linked, &["commit", "-S", "-m", "signed"]);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_git-mcp"));
+    command
+        .env("PATH", "")
+        .arg("--pre-push-signer")
+        .arg(key.with_extension("pub"));
+    let mut client = Client::spawn(dir, command);
+    let args = json!({"directory":linked});
+    let checked = client.ok("git_pre_push_check", args.clone());
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(checked["branch"], "topic");
+    assert_eq!(checked["base_source"], "local_tracking_ref");
+    assert_eq!(
+        checked["commits"],
+        json!([{"commit":checked["head"],"signature":"valid_trusted"}])
+    );
+    let digest = checked["tree_sha256"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+
+    let mut unconfigured = Client::new(dir);
+    let untrusted = unconfigured.ok("git_pre_push_check", args.clone());
+    assert_eq!(untrusted["ok"], false);
+    assert_eq!(untrusted["commits"][0]["signature"], "untrusted");
+
+    fs::write(linked.join("dir/a"), "staged").unwrap();
+    git(&linked, &["add", "dir/a"]);
+    fs::write(linked.join("dir/a"), "dirty").unwrap();
+    let gitdir = dir.join(".git/worktrees/linked");
+    let index = fs::read(gitdir.join("index")).unwrap();
+    assert_eq!(client.ok("git_pre_push_check", args.clone()), checked);
+    assert_eq!(fs::read(gitdir.join("index")).unwrap(), index);
+    git(&linked, &["commit", "--no-gpg-sign", "-m", "unsigned"]);
+    let rejected = client.ok("git_pre_push_check", args);
+    assert_eq!(rejected["ok"], false);
+    assert_ne!(rejected["tree_sha256"], checked["tree_sha256"]);
+    assert_eq!(rejected["commits"][0]["signature"], "unsigned");
+    assert_eq!(rejected["commits"][1]["signature"], "valid_trusted");
+}
+
+#[test]
+fn pre_push_requires_a_known_base_and_scoped_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["commit", "--allow-empty", "-m", "base"]);
+    let mut client = Client::new(dir);
+    client.reject("git_pre_push_check", json!({"directory":dir}));
+    client.reject(
+        "git_pre_push_check",
+        json!({"directory":dir,"base_commit":"HEAD"}),
+    );
+    client.reject(
+        "git_pre_push_check",
+        json!({"directory":dir.parent().unwrap()}),
+    );
+    let state = client.ok("repo_inspect", json!({"directory":dir}));
+    let checked = client.ok(
+        "git_pre_push_check",
+        json!({"directory":dir,"base_commit":state["head"]}),
+    );
+    assert_eq!(checked["base_source"], "explicit_commit");
+    assert_eq!(checked["ok"], true);
+    assert_eq!(checked["commits"], json!([]));
+}
+
+#[test]
 fn inspect_and_compare() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -121,7 +213,7 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let schema = &tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["inputSchema"];
     assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
     assert_eq!(schema["then"]["required"], json!(["base"]));
@@ -374,7 +466,7 @@ fn delivery_scope() {
     git(dir, &["init", "-b", "main"]);
     let mut c = Client::start(dir, true);
     let list = c.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
     for paths in [json!([]), json!([".."]), json!(["."]), json!(["/a"])] {
         c.reject("git_stage", json!({"directory":dir,"paths":paths}));
     }
