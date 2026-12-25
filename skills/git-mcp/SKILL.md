@@ -32,6 +32,11 @@ Use `paths` for exact literal files. Opt in explicitly to git_stage
 `directory_scope` to stage only modified tracked files matching the given literal
 relative file or directory paths. Stage no new files and leave the index unchanged
 when there are no candidates.
+Before pushing, use git_pre_push_check with the absolute checkout or linked
+worktree root. The server trusts SSH Ed25519 keys supplied through repeated
+--pre-push-signer options. Verify the base against the intended destination
+and use the returned HEAD for the push. Check the SHA-256 fingerprint and
+report any failed signature. Use repo_inspect to check for working changes.
 For authorized pushes check git_remote_info with the expected owner/repo.
 git_remote_info resolves SSH host aliases in scp-like and `ssh://` push URLs
 via `ssh -G` to the effective host and requires exactly one GitHub origin

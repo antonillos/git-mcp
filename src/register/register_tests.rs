@@ -1,5 +1,53 @@
-use super::{Flags, Plan, Registration, Result};
+use super::{Flags, Plan, Registration, Result, UNEXPECTED, run};
 use std::fs;
+
+#[test]
+fn preserves_and_deduplicates_existing_signers_before_roots() {
+    let registration = Registration {
+        binary: "/bin/git-mcp".into(),
+        flags: Flags::default(),
+    };
+    let args = [
+        "--root",
+        "/repo",
+        "--pre-push-signer",
+        "key.pub",
+        "--pre-push-signer",
+        "other.pub",
+        "--pre-push-signer",
+        "key.pub",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        registration.command("/old/git-mcp", &args).unwrap(),
+        [
+            "/bin/git-mcp",
+            "--pre-push-signer",
+            "key.pub",
+            "--pre-push-signer",
+            "other.pub",
+            "--root",
+            "/repo"
+        ]
+    );
+}
+
+#[test]
+fn rejects_new_or_missing_signer_operands() {
+    let error = run(
+        "/bin/git-mcp".into(),
+        vec!["--pre-push-signer".into(), "key.pub".into()],
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), UNEXPECTED);
+    assert_eq!(
+        Flags::parse(&["--pre-push-signer".into()])
+            .err()
+            .unwrap()
+            .to_string(),
+        UNEXPECTED
+    );
+}
 
 fn non_idempotent(text: &str, _: &Registration) -> Result<String> {
     Ok(format!("{text}changed"))

@@ -45,6 +45,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        None => server::serve(cli.server).await,
+        None => server::serve().await,
     }
 }

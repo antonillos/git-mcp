@@ -1,5 +1,6 @@
-use crate::git::delivery;
 use crate::git::{self, Diff, Inspect};
+use crate::git::{delivery, pre_push};
+use clap::Parser;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -10,7 +11,8 @@ use rmcp::{
 };
 use std::path::PathBuf;
 
-#[derive(clap::Args)]
+#[derive(Parser)]
+#[command(version)]
 pub(crate) struct Args {
     /// Trusted checkout or parent directory. Repeat for additional roots.
     #[arg(long, required = true)]
@@ -18,6 +20,9 @@ pub(crate) struct Args {
     /// Allow exact roots only, or all checkouts at or below a configured root.
     #[arg(long, value_name = "DIRECTORY", num_args = 0..=1, default_missing_value = "__exact_roots__", action = clap::ArgAction::Append)]
     allow_write: Vec<PathBuf>,
+    /// Trusted OpenSSH Ed25519 public key file for pre-push checks. Repeat as needed.
+    #[arg(long)]
+    pre_push_signer: Vec<PathBuf>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -31,6 +36,7 @@ struct RootRequest {
 struct Server {
     roots: Vec<PathBuf>,
     writes: delivery::Scope,
+    pre_push_signers: std::sync::Arc<Vec<ssh_key::PublicKey>>,
     router: ToolRouter<Self>,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -63,6 +69,30 @@ fn failure(error: git::ToolError) -> CallToolResult {
 
 #[tool_router]
 impl Server {
+    #[tool(
+        description = "Check signatures and compute a SHA-256 tree fingerprint for the current branch before pushing to origin. Uses the local tracking ref or an explicit base for a new branch.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn git_pre_push_check(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<pre_push::Request>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid pre-push arguments"));
+        };
+        let roots = self.roots.clone();
+        let keys = self.pre_push_signers.clone();
+        tokio::task::spawn_blocking(move || pre_push::check(&roots, &keys, input))
+            .await
+            .unwrap_or(Err(git::ToolError::InternalError("Pre-push check failed")))
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
     #[tool(
         description = "Plan a root addition for Codex and OpenCode. Requires user approval and local installation. Never grants access.",
         annotations(
@@ -319,23 +349,45 @@ impl ServerHandler for Server {
     }
 }
 
-pub(crate) async fn serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let roots = args
-        .root
+fn load_signers(paths: &[PathBuf]) -> Result<Vec<ssh_key::PublicKey>, &'static str> {
+    let keys = paths
+        .iter()
+        .map(ssh_key::PublicKey::read_openssh_file)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Invalid pre-push signer public key")?;
+    if keys
+        .iter()
+        .any(|key| key.algorithm() != ssh_key::Algorithm::Ed25519)
+    {
+        return Err("Expected Ed25519 pre-push signer public keys");
+    }
+    Ok(keys)
+}
+
+fn load_roots(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let roots = paths
         .into_iter()
         .map(std::fs::canonicalize)
         .collect::<Result<Vec<_>, _>>()?;
-    if roots.iter().any(|p| !p.is_dir()) {
+    if roots.iter().any(|path| !path.is_dir()) {
         return Err("Expected directory roots".into());
     }
+    Ok(roots)
+}
+
+pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let roots = load_roots(args.root)?;
     let mut router = Server::tool_router();
     let writes = delivery::Scope::new(&roots, &args.allow_write)?;
     if !args.allow_write.is_empty() {
         router += Server::delivery_router();
     }
+    let pre_push_signers = load_signers(&args.pre_push_signer)?;
     Server {
         roots,
         writes,
+        pre_push_signers: pre_push_signers.into(),
         router,
         lock: Default::default(),
     }

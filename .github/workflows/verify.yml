@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p target/crap
           cargo llvm-cov --locked --all-targets --lcov --output-path target/crap/coverage.lcov
-          cargo crap --path . --lcov target/crap/coverage.lcov --exclude '**/*_tests.rs' --threshold 8 --format json --output target/crap/report.json || test "$?" -eq 1
+          cargo crap --path . --lcov target/crap/coverage.lcov --exclude '**/*_tests.rs' --exclude 'vendor/**' --threshold 8 --format json --output target/crap/report.json || test "$?" -eq 1
       - name: Enforce CRAP budget
         run: |
           jq -e '.threshold == 8 and .max_warnings.rust == 0' tools/crap/baseline.json

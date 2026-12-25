@@ -94,6 +94,7 @@ access. Restart the client after editing its configuration.
 | `repo_inspect` | Check the branch, HEAD, status and optional diff stats. |
 | `repo_diff` | Compare tracked files and request a patch or summary. |
 | `git_diff_check` | Find whitespace errors and leftover conflict markers. |
+| `git_pre_push_check` | Check outgoing signatures and fingerprint the committed tree with SHA-256. |
 | `repo_root_plan` | Preview how to register another directory. |
 
 ### Inspect a checkout
@@ -139,6 +140,41 @@ Pass `directory`, optional literal `paths`, and `mode` set to `unstaged`
 including source lines that are discarded. The result contains `clean`,
 `truncated` and `diagnostics` with Git-formatted `path`, one-based `line`
 and `message`. Narrow paths if truncated, even if diagnostics is empty.
+
+### Check before pushing
+
+Add `--pre-push-signer /absolute/path/signing-key.pub` to the server's
+arguments once per trusted SSH Ed25519 public key. Configure trusted keys
+in the server registration. The checkout and tool caller cannot add signers.
+
+```json
+{"directory":"/absolute/worktree"}
+```
+
+`git_pre_push_check` checks the current branch against the local
+`refs/remotes/origin/<branch>`. For a new branch without a tracking ref,
+supply a full `base_commit` from the intended destination history. Use a
+fresh destination snapshot. The response identifies the checked HEAD,
+base and source of the base. This check is offline and read-only.
+
+Every commit reachable from HEAD and excluded by neither the base nor its
+ancestors gets a signature result. `ok` requires all outgoing signatures
+to match trusted keys and verify. Unsigned commits, untrusted keys,
+invalid signatures and unsupported formats fail the check. OpenPGP and
+X.509 are unsupported. An empty outgoing set passes the signature check.
+
+The tool calculates `tree_sha256` from committed data in Rust. Format
+`git-mcp-tree-sha256-v1` hashes each tree in Git entry order, starting with
+the ASCII format name and a NUL byte. Each entry contributes its mode as
+a big-endian u16, its raw name prefixed by a big-endian u64 length, and a
+32-byte digest. The digest covers blob bytes, a nested tree, or the raw
+Git object ID for a submodule. The index and working files are outside
+the fingerprint. The check rejects shallow history and enforces limits
+of 512 outgoing commits, 100,000 tree entries, 512 MiB of blob data and
+128 tree levels.
+
+Use the returned HEAD when calling `git_push` and inspect the worktree
+separately with `repo_inspect` if you require a clean checkout.
 
 ### Results and errors
 

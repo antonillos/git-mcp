@@ -15,6 +15,7 @@ const NAME: &str = "git-mcp";
 const WRITE: &str = "--allow-write";
 const SCOPE: &str = "--allow-write=";
 const ROOT: &str = "--root";
+const SIGNER: &str = "--pre-push-signer";
 const UNEXPECTED: &str = "Unexpected git-mcp command. Review the existing registration.";
 const SYMLINK: &str = "Refusing symlinked configuration";
 
@@ -22,6 +23,7 @@ const SYMLINK: &str = "Refusing symlinked configuration";
 struct Flags {
     roots: Vec<String>,
     writes: Vec<String>,
+    signers: Vec<String>,
 }
 
 impl Flags {
@@ -29,21 +31,33 @@ impl Flags {
         let mut flags = Self::default();
         let mut tokens = args.iter().peekable();
         while let Some(flag) = tokens.next() {
-            match flag.as_str() {
-                ROOT => flags
-                    .roots
-                    .push(tokens.next_if(|s| operand(s)).ok_or(UNEXPECTED)?.clone()),
-                WRITE => flags.writes.push(
-                    tokens
-                        .next_if(|s| operand(s))
-                        .map_or_else(|| WRITE.to_owned(), |scope| format!("{SCOPE}{scope}")),
-                ),
-                scoped if scoped.starts_with(SCOPE) => flags.writes.push(flag.clone()),
-                _ => return Err(UNEXPECTED.into()),
-            }
+            flags.parse_flag(flag, &mut tokens)?;
         }
         flags.validate()?;
         Ok(flags)
+    }
+
+    fn parse_flag(
+        &mut self,
+        flag: &str,
+        tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>,
+    ) -> Result<()> {
+        match flag {
+            ROOT => self
+                .roots
+                .push(tokens.next_if(|s| operand(s)).ok_or(UNEXPECTED)?.clone()),
+            SIGNER => self
+                .signers
+                .push(tokens.next_if(|s| operand(s)).ok_or(UNEXPECTED)?.clone()),
+            WRITE => self.writes.push(
+                tokens
+                    .next_if(|s| operand(s))
+                    .map_or_else(|| WRITE.to_owned(), |scope| format!("{SCOPE}{scope}")),
+            ),
+            scoped if scoped.starts_with(SCOPE) => self.writes.push(flag.to_owned()),
+            _ => return Err(UNEXPECTED.into()),
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -89,6 +103,11 @@ impl Registration {
             .collect::<Result<Vec<_>>>()?;
         Ok(std::iter::once(self.binary.clone())
             .chain(ordered_unique(writes))
+            .chain(
+                ordered_unique(existing.signers)
+                    .into_iter()
+                    .flat_map(|signer| [SIGNER.to_owned(), signer]),
+            )
             .chain(roots.into_iter().flat_map(|root| [ROOT.to_owned(), root]))
             .collect())
     }
@@ -158,6 +177,9 @@ pub fn run(binary: OsString, args: Vec<OsString>) -> Result<()> {
         .map(|arg| arg.into_string().map_err(|_| UNEXPECTED));
     let binary = binary.into_string().map_err(|_| UNEXPECTED)?;
     let mut flags = Flags::parse(&args.collect::<std::result::Result<Vec<_>, _>>()?)?;
+    if !flags.signers.is_empty() {
+        return Err(UNEXPECTED.into());
+    }
     flags.roots = flags
         .roots
         .iter()
