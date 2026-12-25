@@ -91,7 +91,9 @@ printf 'Installed binary: %s\nInstalled skill: %s\n' "${bin_dir}/${binary}" "${s
 
 binary_path="$(CDPATH= cd -- "${bin_dir}" && pwd -P)/${binary}"
 if (( ${#roots[@]} == 0 )); then roots=("$script_dir"); fi
-python3 "$script_dir/register.py" "$binary_path" ${write_args[@]+"${write_args[@]}"} "${roots[@]}"
+root_args=()
+for root in "${roots[@]}"; do root_args+=(--root "$root"); done
+"$binary_path" register "$binary_path" ${write_args[@]+"${write_args[@]}"} "${root_args[@]}"
 printf 'Registered git-mcp. Reload Codex and OpenCode.\n'
 mkdir -p -- "${launcher_dir}"
 launcher_path="${launcher_dir}/${binary}"

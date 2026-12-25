@@ -6,11 +6,23 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+fn fixture_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap();
+    // Prefer system Git to developer tracking shims that require a real HOME.
+    if cfg!(target_os = "macos") {
+        return std::env::join_paths(
+            std::iter::once("/usr/bin".into()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+    }
+    path
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", fixture_path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
@@ -42,11 +54,12 @@ impl Client {
     }
     fn scoped(root: &Path, write: bool, scope: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_git-mcp"));
+        command.env("PATH", fixture_path());
         if let Some(scope) = scope {
             command.arg("--allow-write").arg(scope);
         }
         if write {
-            let path = std::env::var_os("PATH").unwrap();
+            let path = fixture_path();
             let paths = std::iter::once(root.join("bin")).chain(std::env::split_paths(&path));
             command
                 .arg("--allow-write")
@@ -307,6 +320,161 @@ fn comparison_errors() {
 }
 
 #[test]
+fn patch_pagination_and_limit_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    let content = "abcé\n".repeat(15000);
+    fs::write(dir.join("large"), &content).unwrap();
+    git(dir, &["add", "large"]);
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let mut c = Client::new(dir);
+    for limit in [0, 65537] {
+        let reply = c.call("repo_diff", json!({"directory":dir,"max_bytes":limit}));
+        let message = reply["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(message.contains("65536") && message.contains("paths"));
+    }
+    let mut offset = 0;
+    let mut patch = String::new();
+    let mut pages = 0;
+    loop {
+        let result = c.ok("repo_diff", json!({"directory":dir,"mode":"staged","format":"patch","max_bytes":4095,"offset_bytes":offset}));
+        let part = result["output"].as_str().unwrap();
+        assert!(part.len() <= 4095);
+        patch.push_str(part);
+        pages += 1;
+        if result["truncated"] == false {
+            assert!(result["next_offset"].is_null());
+            break;
+        }
+        let next = result["next_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next, offset + result["bytes"].as_u64().unwrap() as usize);
+        offset = next;
+        assert!(pages < 100);
+    }
+    assert!(pages > 1);
+    assert!(patch.contains(&format!("+{}", content.replace('\n', "\n+"))[..100]));
+    assert_eq!(patch.matches("+abcé\n").count(), 15000);
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn strict_patch_pages_preserve_utf8_and_reject_invalid_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    fs::write(dir.join("text"), "prefixéend\n").unwrap();
+    git(dir, &["add", "text"]);
+    let mut c = Client::new(dir);
+    let args = json!({"directory":dir,"mode":"staged","format":"patch"});
+    let full = c.ok("repo_diff", args.clone())["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = full.find("é").unwrap() + 1;
+    let mut page_args = args.clone();
+    page_args["max_bytes"] = json!(split);
+    page_args["offset_bytes"] = json!(0);
+    let first = c.ok("repo_diff", page_args.clone());
+    assert_eq!(first["output"].as_str().unwrap(), &full[..split - 1]);
+    page_args["offset_bytes"] = first["next_offset"].clone();
+    let second = c.ok("repo_diff", page_args.clone());
+    assert_eq!(
+        format!(
+            "{}{}",
+            first["output"].as_str().unwrap(),
+            second["output"].as_str().unwrap()
+        ),
+        full
+    );
+    for limit in 1..=3 {
+        page_args["max_bytes"] = json!(limit);
+        page_args["offset_bytes"] = json!(full.find("é").unwrap());
+        let response = c.call("repo_diff", page_args.clone());
+        if response["result"]["isError"] == true {
+            assert!(response.to_string().contains("max_bytes is too small"));
+        } else {
+            assert!(
+                response["result"]["structuredContent"]["output"]
+                    .as_str()
+                    .is_some()
+            );
+        }
+    }
+    fs::write(dir.join("text"), b"invalid \xff and \xc3\xa9\n").unwrap();
+    git(dir, &["add", "text"]);
+    let response = c.call(
+        "repo_diff",
+        json!({"directory":dir,"mode":"staged","format":"patch","offset_bytes":0}),
+    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        response
+            .to_string()
+            .contains("Diff contains non-UTF-8 bytes; narrow paths")
+    );
+}
+
+#[test]
+fn directory_scope_truncation_preserves_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init"]);
+    fs::create_dir(dir.join("many")).unwrap();
+    for i in 0..1500 {
+        fs::write(
+            dir.join(format!("many/{i:04}-{}", "x".repeat(45))),
+            "before",
+        )
+        .unwrap();
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "fixture"]);
+    for i in 0..1500 {
+        fs::write(dir.join(format!("many/{i:04}-{}", "x".repeat(45))), "after").unwrap();
+    }
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let mut c = Client::start(dir, true);
+    let result = c.call(
+        "git_stage",
+        json!({"directory":dir,"directory_scope":["many"]}),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(
+        result
+            .to_string()
+            .contains("Modified file list exceeds the staging limit")
+    );
+    assert_eq!(index, fs::read(dir.join(".git/index")).unwrap());
+}
+
+#[test]
+fn delivery_scope_explains_read_and_write_difference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init"]);
+    git(root, &["commit", "--allow-empty", "-m", "fixture"]);
+    git(root, &["worktree", "add", "--detach", "linked"]);
+    let linked = root.join("linked");
+    let mut client = Client::start(root, true);
+    assert!(client.ok("repo_inspect", json!({"directory":linked}))["head"].is_string());
+    let reply = client.call(
+        "git_remote_info",
+        json!({"directory":linked,"repository":"owner/repo"}),
+    );
+    let error = &reply["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "root_not_allowed");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("exact write root")
+    );
+}
+
+#[test]
 fn boundaries() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -398,6 +566,7 @@ fn worktree_scope() {
     let other = dir.join("other");
     fs::create_dir(&other).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_git-mcp"));
+    command.env("PATH", fixture_path());
     let mut c = Client(
         command
             .arg("--root")
@@ -523,8 +692,21 @@ fn signed_delivery() {
     );
     fs::create_dir(dir.join("bin")).unwrap();
     let ssh = dir.join("bin/ssh");
+    // Control ssh -G and transport independently of any machine SSH configuration.
     fs::write(&ssh,r#"#!/bin/sh
 case "$*" in
+  *-G*broken-alias*) echo private-diagnostic >&2; exit 1 ;;
+  *-T*long-banner-alias*)
+    printf '%s\n' "Hi owner! You've successfully authenticated, but GitHub does not provide shell access." >&2
+    printf 'SECRET_CONSUMED_PAYLOAD' >&2
+    i=0
+    while [ "$i" -lt 100 ]; do printf '                      '; i=$((i + 1)); done >&2
+    printf 'SECRET_TRAILING_PAYLOAD' >&2
+    exit 1 ;;
+  *-T*banner-alias*) echo secret-shell-banner >&2; exit 1 ;;
+  *ProxyCommand*) touch evil-side-effect; exit 1 ;;
+  *-G*other-alias*) echo 'hostname non-github.example' ;;
+  *-G*) echo 'hostname github.com' ;;
   *git-receive-pack*) exec git-receive-pack remote.git ;;
   *) echo "Hi owner! You've successfully authenticated, but GitHub does not provide shell access." >&2; exit 1 ;;
 esac
@@ -572,7 +754,106 @@ esac
     );
     let remote = json!({"directory":dir,"repository":"owner/demo"});
     assert_eq!(c.ok("git_remote_info", remote.clone())["login"], "owner");
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@long-banner-alias:owner/demo.git",
+        ],
+    );
+    let oversized = c.call("git_remote_info", remote.clone());
+    let error = &oversized["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "git_error", "{oversized}");
+    assert_eq!(
+        error["message"],
+        "Delivery operation failed. Inspect local and remote state before retrying."
+    );
+    let serialized = oversized.to_string();
+    assert!(!serialized.contains("SECRET_CONSUMED_PAYLOAD"));
+    assert!(!serialized.contains("SECRET_TRAILING_PAYLOAD"));
+    for (url, code, diagnostic) in [
+        (
+            "https://private.example/owner/demo.git",
+            "invalid_params",
+            "unrecognized",
+        ),
+        (
+            "git@other-alias:owner/demo.git",
+            "invalid_params",
+            "non-GitHub",
+        ),
+        (
+            "git@broken-alias:owner/demo.git",
+            "internal_error",
+            "ssh -G",
+        ),
+    ] {
+        git(dir, &["remote", "set-url", "origin", url]);
+        let result = c.call("git_remote_info", remote.clone());
+        let error = &result["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], code, "{result}");
+        assert!(error["message"].as_str().unwrap().contains(diagnostic));
+        assert!(!result.to_string().contains(url));
+        assert!(!result.to_string().contains("private-diagnostic"));
+    }
     let push = json!({"directory":dir,"commit":oid,"branch":"main","repository":"owner/demo","login":"owner"});
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@banner-alias:owner/demo.git",
+        ],
+    );
+    for (tool, args) in [
+        ("git_remote_info", remote.clone()),
+        ("git_push", push.clone()),
+    ] {
+        let result = c.call(tool, args);
+        let error = &result["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "git_error", "{result}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("Delivery operation failed")
+        );
+        assert!(!result.to_string().contains("secret-shell-banner"));
+    }
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@-oProxyCommand=evil:owner/demo.git",
+        ],
+    );
+    let rejected = c.call("git_remote_info", remote.clone());
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert!(!dir.join("evil-side-effect").exists());
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@work-alias/owner/demo.git",
+        ],
+    );
+    assert_eq!(c.ok("git_remote_info", remote.clone())["login"], "owner");
+    git(
+        dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@work-alias:owner/demo.git",
+        ],
+    );
     for (key, value) in [
         ("login", "other"),
         ("branch", "other"),
@@ -582,9 +863,18 @@ esac
     ] {
         let mut bad = push.clone();
         bad[key] = json!(value);
+        c.reject("git_push", bad.clone());
+        bad["dry_run"] = json!(true);
         c.reject("git_push", bad);
     }
-    assert_eq!(c.ok("git_push", push)["commit"], *oid);
+    let mut dry = push.clone();
+    dry["dry_run"] = json!(true);
+    let preview = c.ok("git_push", dry);
+    assert!(preview["dry_run"].as_bool().unwrap());
+    assert!(!dir.join("remote.git/refs/heads/main").exists());
+    let delivered = c.ok("git_push", push);
+    assert_eq!(delivered["commit"], *oid);
+    assert_eq!(preview["preflight"], delivered["preflight"]);
     assert_eq!(
         fs::read_to_string(dir.join("remote.git/refs/heads/main"))
             .unwrap()
@@ -614,6 +904,41 @@ esac
         ],
     );
     c.reject("git_remote_info", remote);
+}
+
+#[test]
+fn stages_only_modified_tracked_files_under_literal_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    fs::create_dir(dir.join("literal[*]")).unwrap();
+    for name in ["literal[*]/tracked", "literal[*]/deleted", "outside"] {
+        fs::write(dir.join(name), "before\n").unwrap();
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "fixture"]);
+    fs::remove_file(dir.join("literal[*]/deleted")).unwrap();
+    for name in ["literal[*]/tracked", "literal[*]/untracked", "outside"] {
+        fs::write(dir.join(name), "after\n").unwrap();
+    }
+    let mut c = Client::start(dir, true);
+    c.reject(
+        "git_stage",
+        json!({"directory":dir,"directory_scope":["../outside"]}),
+    );
+    c.reject(
+        "git_stage",
+        json!({"directory":dir,"directory_scope":["literal[*]"],"paths":["outside"]}),
+    );
+    let scope = json!({"directory":dir,"directory_scope":["literal[*]"]});
+    assert_eq!(c.ok("git_stage", scope.clone())["ok"], true);
+    let status = c.ok("repo_inspect", json!({"directory":dir}));
+    assert_eq!(status["status"]["staged"], 2);
+    assert_eq!(status["status"]["unstaged"], 1);
+    assert_eq!(status["status"]["untracked"], 1);
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    assert_eq!(c.ok("git_stage", scope)["ok"], true);
+    assert_eq!(index, fs::read(dir.join(".git/index")).unwrap());
 }
 
 #[test]

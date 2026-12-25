@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version)]
-struct Args {
+pub(crate) struct Args {
     /// Trusted checkout or parent directory. Repeat for additional roots.
     #[arg(long, required = true)]
     root: Vec<PathBuf>,
@@ -210,7 +210,7 @@ impl Server {
     )]
     async fn git_stage(
         &self,
-        Parameters(Checked(input)): Parameters<Checked<delivery::Paths>>,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Stage>>,
     ) -> CallToolResult {
         let Some(input) = input else {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));

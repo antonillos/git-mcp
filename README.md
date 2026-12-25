@@ -13,8 +13,8 @@ push a verified commit to GitHub over SSH.
 
 ## Install
 
-You need a recent Git on PATH, stable Rust with edition 2024 support and
-Python 3.11 or later. Run the installer from this checkout, then restart
+You need a recent Git on PATH and stable Rust with edition 2024 support.
+Run the installer from this checkout, then restart
 your clients. To launch the server directly, use the second command.
 
 ```sh
@@ -25,7 +25,7 @@ your clients. To launch the server directly, use the second command.
 The installer builds a locked release, installs the binary under
 `~/.local/libexec/git-mcp`, links it in `~/.local/bin` when available,
 and installs one shared skill for Codex and OpenCode under
-`~/.agents/skills/git-mcp`. Python 3.11+ registers both clients, preserving existing roots.
+`~/.agents/skills/git-mcp`. The installed binary registers both clients, preserving existing roots.
 Use `--no-build` to reuse a release binary or
 `--force` to back up and replace a modified skill. See `./install.sh --help`
 for directory overrides.

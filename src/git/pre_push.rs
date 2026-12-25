@@ -158,6 +158,9 @@ fn verify_signature(sig: &SshSig, data: &[u8]) -> Option<()> {
     if sig.namespace() != "git" || sig.algorithm() != Algorithm::Ed25519 {
         return None;
     }
+    if sig.hash_alg() != ssh_key::HashAlg::Sha512 {
+        return None;
+    }
     let public_key = sig.public_key().ed25519()?;
     let public_key = ed25519_compact::PublicKey::from_slice(public_key.as_ref()).ok()?;
     let signature = ed25519_compact::Signature::from_slice(sig.signature_bytes()).ok()?;
@@ -235,4 +238,45 @@ fn entry_hash(
         .checked_sub(blob.data.len())
         .ok_or_else(tree_limit)?;
     Ok(Sha256::digest(&blob.data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{signed_data, verify_signature};
+    use ssh_key::{Algorithm, HashAlg, SshSig};
+
+    fn signature(hash: HashAlg, namespace: &str, data: &[u8]) -> SshSig {
+        let key = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([7; 32]));
+        let public = ssh_key::public::Ed25519PublicKey(*key.pk);
+        let make = |bytes: Vec<u8>| {
+            SshSig::new(
+                public.into(),
+                namespace,
+                hash,
+                ssh_key::Signature::new(Algorithm::Ed25519, bytes).unwrap(),
+            )
+            .unwrap()
+        };
+        let placeholder = make(vec![0; 64]);
+        let message = signed_data(&placeholder, data).unwrap();
+        make(key.sk.sign(message, None).as_ref().to_vec())
+    }
+
+    #[test]
+    fn rejects_sha256_signature() {
+        let data = b"payload";
+        assert!(verify_signature(&signature(HashAlg::Sha256, "git", data), data).is_none());
+    }
+
+    #[test]
+    fn rejects_wrong_namespace() {
+        let data = b"payload";
+        assert!(verify_signature(&signature(HashAlg::Sha512, "other", data), data).is_none());
+    }
+
+    #[test]
+    fn accepts_sha512_signature() {
+        let data = b"payload";
+        assert!(verify_signature(&signature(HashAlg::Sha512, "git", data), data).is_some());
+    }
 }

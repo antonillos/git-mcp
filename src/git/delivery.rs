@@ -7,13 +7,30 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::AsyncReadExt,
+    process::{ChildStderr, Command},
+};
+
+#[cfg(test)]
+#[path = "../../tests/unit/delivery_parsing.rs"]
+mod parsing_tests;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Paths {
     directory: PathBuf,
     paths: Vec<PathBuf>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    directory: PathBuf,
+    #[serde(default)]
+    paths: Vec<PathBuf>,
+    /// Deny by default: explicitly provide literal relative file or directory paths.
+    directory_scope: Option<Vec<PathBuf>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -34,6 +51,7 @@ pub struct Revision {
 #[serde(deny_unknown_fields)]
 pub struct Remote {
     directory: PathBuf,
+    /// Exact owner/repo expected in the single origin push URL after SSH host resolution.
     repository: String,
 }
 
@@ -41,10 +59,14 @@ pub struct Remote {
 #[serde(deny_unknown_fields)]
 pub struct Push {
     directory: PathBuf,
+    /// Exact owner/repo expected in the single origin push URL after SSH host resolution.
     repository: String,
     login: String,
     branch: String,
     commit: String,
+    /// Run delivery preflight and report the planned update without invoking git push.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 fn failed() -> ToolError {
@@ -86,11 +108,14 @@ impl Scope {
 async fn checkout(scope: &Scope, directory: &Path) -> Result<Repo> {
     let mut roots = scope.exact.clone();
     roots.extend(scope.subtrees.iter().cloned());
-    let repo = Repo::open(&roots, directory).await?;
+    let repo = Repo::open(&roots, directory).await.map_err(|error| match error {
+        ToolError::RootNotAllowed(_) => ToolError::RootNotAllowed("Delivery requires an exact write root or a checkout within an authorized write subtree"),
+        other => other,
+    })?;
     if !scope.exact.contains(&repo.0) && !scope.subtrees.iter().any(|path| repo.0.starts_with(path))
     {
         return Err(ToolError::RootNotAllowed(
-            "Delivery requires an authorized checkout",
+            "Delivery requires an exact write root or a checkout within an authorized write subtree",
         ));
     }
     Ok(repo)
@@ -140,8 +165,55 @@ async fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-pub async fn stage(roots: &Scope, input: Paths) -> Result<Value> {
-    change_index(roots, input, &["add", "--"]).await
+pub async fn stage(roots: &Scope, input: Stage) -> Result<Value> {
+    match input.directory_scope {
+        None => {
+            change_index(
+                roots,
+                Paths {
+                    directory: input.directory,
+                    paths: input.paths,
+                },
+                &["add", "--"],
+            )
+            .await
+        }
+        Some(dirs) if input.paths.is_empty() => {
+            stage_directories(roots, &input.directory, &dirs).await
+        }
+        Some(_) => Err(ToolError::InvalidParams(
+            "Specify paths or directory_scope, not both",
+        )),
+    }
+}
+
+async fn stage_directories(roots: &Scope, directory: &Path, dirs: &[PathBuf]) -> Result<Value> {
+    validate_paths(dirs)?;
+    let repo = checkout(roots, directory).await?;
+    if !dirs.is_empty() {
+        stage_modified(&repo, dirs).await?;
+    }
+    Ok(json!({"ok":true}))
+}
+
+async fn stage_modified(repo: &Repo, dirs: &[PathBuf]) -> Result<()> {
+    let (bytes, truncated) = repo
+        .run(&["ls-files", "-m", "-z", "--"], dirs, super::LIMIT)
+        .await?;
+    if truncated {
+        return Err(ToolError::InvalidParams(
+            "Modified file list exceeds the staging limit",
+        ));
+    }
+    let paths = std::str::from_utf8(&bytes)
+        .map_err(|_| ToolError::InvalidParams("Directory staging requires UTF-8 paths"))?;
+    if !paths.is_empty() {
+        run(git(repo)
+            .args(["add", "-u", "--"])
+            .args(paths.split_terminator('\0')))
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn unstage(roots: &Scope, input: Paths) -> Result<Value> {
@@ -211,22 +283,105 @@ fn validate_repository(repository: &str) -> Result<()> {
     Ok(())
 }
 
-async fn destination(repo: &Repo, repository: &str) -> Result<()> {
+async fn destination(repo: &Repo, repository: &str) -> Result<String> {
     validate_repository(repository)?;
-    let mut cmd = git(repo);
-    cmd.args(["remote", "get-url", "--push", "--all", "origin"])
-        .stdout(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| failed())?;
-    let bytes = super::read_stdout(&mut child, 1024).await?;
-    if bytes != format!("git@github.com:{repository}.git\n").as_bytes() {
-        return Err(ToolError::InvalidParams(
-            "Expected exactly one matching GitHub SSH origin",
+    let (success, urls) =
+        capture(git(repo).args(["remote", "get-url", "--push", "--all", "origin"])).await?;
+    let url = single_origin(success, &urls)?;
+    let (host, path) = ssh_origin(url).ok_or(ToolError::InvalidParams(
+        "Origin push URLs: 1; excluded non-SSH or unrecognized SSH shape: 1; host not resolved",
+    ))?;
+    let shape = check_host(repo, host).await?;
+    if path.strip_suffix(".git") != Some(repository) {
+        return Err(ToolError::InvalidDestination(format!(
+            "Origin push URLs: 1; {shape} resolves to GitHub; excluded repository mismatch: 1"
+        )));
+    }
+    Ok(host.to_owned())
+}
+
+async fn capture(cmd: &mut Command) -> Result<(bool, String)> {
+    let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(|_| failed())?;
+    let bytes = super::read_stdout(&mut child, super::LIMIT).await?;
+    if bytes.len() > super::LIMIT {
+        return Err(ToolError::InternalError(
+            "Delivery metadata exceeds output limit",
         ));
     }
-    if !child.wait().await.map_err(|_| failed())?.success() {
-        return Err(failed());
+    let success = child.wait().await.map_err(|_| failed())?.success();
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ToolError::InternalError("Invalid delivery metadata encoding"))?;
+    Ok((success, text))
+}
+
+fn single_origin(success: bool, urls: &str) -> Result<&str> {
+    let count = urls.lines().count();
+    match (success, count) {
+        (true, 1) => Ok(urls.trim_end_matches('\n')),
+        (_, 0) => Err(ToolError::InvalidParams(
+            "Origin push URLs: 0; no URL shape or resolved host",
+        )),
+        (true, _) => Err(ToolError::InvalidDestination(format!(
+            "Origin push URLs: {count}; multiple push URLs excluded; host shapes not evaluated"
+        ))),
+        (false, _) => Err(ToolError::InternalError(
+            "Could not read origin push URLs; host shapes not evaluated",
+        )),
     }
-    Ok(())
+}
+
+fn ssh_origin(url: &str) -> Option<(&str, &str)> {
+    let (host, path) = match url.strip_prefix("ssh://git@") {
+        Some(url) => url.split_once('/')?,
+        None => url.strip_prefix("git@")?.split_once(':')?,
+    };
+    valid_host(host).then_some((host, path))
+}
+
+fn valid_host(host: &str) -> bool {
+    host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+}
+
+fn effective_host(config: &str) -> Option<&str> {
+    config
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .filter(|host| valid_host(host))
+}
+
+fn host_shape(host: &str) -> &'static str {
+    if host.eq_ignore_ascii_case("github.com") {
+        "literal GitHub SSH URL"
+    } else {
+        "SSH alias URL"
+    }
+}
+
+async fn check_host(repo: &Repo, host: &str) -> Result<&'static str> {
+    let shape = host_shape(host);
+    let error = || {
+        ToolError::InternalError("Origin push URLs: 1; could not read ssh -G hostname for SSH URL")
+    };
+    let (success, config) = capture(
+        command(repo, "ssh")
+            .args(SSH.split_whitespace().skip(1))
+            .args(["-G", "-l", "git", "--", host]),
+    )
+    .await
+    .map_err(|_| error())?;
+    let resolved = success
+        .then(|| effective_host(&config))
+        .flatten()
+        .ok_or_else(error)?;
+    if !resolved.eq_ignore_ascii_case("github.com") {
+        return Err(ToolError::InvalidDestination(format!(
+            "Origin push URLs: 1; {shape}; excluded resolved non-GitHub host: 1"
+        )));
+    }
+    Ok(shape)
 }
 
 fn valid_component(s: &str) -> bool {
@@ -237,24 +392,30 @@ fn valid_component(s: &str) -> bool {
 }
 
 const SSH: &str = "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes";
+const IDENTITY_GREETING_LIMIT: usize = 1024;
 
-async fn identity(repo: &Repo) -> Result<String> {
-    let mut ssh = command(repo, "ssh");
-    let mut child = ssh
-        .args(SSH.split_whitespace().skip(1))
-        .args(["-T", "git@github.com"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| failed())?;
+async fn read_identity_greeting(stderr: ChildStderr) -> Result<String> {
     let mut greeting = String::new();
-    child
-        .stderr
-        .take()
-        .ok_or_else(failed)?
-        .take(1024)
+    let bytes_read = stderr
+        .take((IDENTITY_GREETING_LIMIT + 1) as u64)
         .read_to_string(&mut greeting)
         .await
         .map_err(|_| failed())?;
+    if bytes_read > IDENTITY_GREETING_LIMIT {
+        return Err(failed());
+    }
+    Ok(greeting)
+}
+
+async fn identity(repo: &Repo, host: &str) -> Result<String> {
+    let mut ssh = command(repo, "ssh");
+    let mut child = ssh
+        .args(SSH.split_whitespace().skip(1))
+        .args(["-T", "-l", "git", "--", host])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| failed())?;
+    let greeting = read_identity_greeting(child.stderr.take().ok_or_else(failed)?).await?;
     let login = greeting
         .trim()
         .strip_prefix("Hi ")
@@ -273,8 +434,8 @@ async fn identity(repo: &Repo) -> Result<String> {
 
 async fn preflight(repo: &Repo, repository: &str) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(15), async {
-        destination(repo, repository).await?;
-        identity(repo).await
+        let host = destination(repo, repository).await?;
+        identity(repo, &host).await
     })
     .await
     .map_err(|_| ToolError::Timeout("Remote verification timed out"))?
@@ -300,8 +461,18 @@ pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
     if preflight(&repo, &input.repository).await? != input.login {
         return Err(ToolError::InvalidParams("Unexpected SSH identity"));
     }
+    let plan = json!({"branch":input.branch,"expected_remote_oid":null,"action":"push"});
+    if !input.dry_run {
+        push_ref(&repo, &input).await?;
+    }
+    Ok(
+        json!({"commit":input.commit,"branch":input.branch,"remote":"origin","dry_run":input.dry_run,"preflight":plan}),
+    )
+}
+
+async fn push_ref(repo: &Repo, input: &Push) -> Result<()> {
     let spec = format!("{}:refs/heads/{}", input.commit, input.branch);
-    run(git(&repo)
+    run(git(repo)
         .env("GIT_SSH_COMMAND", SSH)
         .env("GIT_SSH_VARIANT", "ssh")
         .args([
@@ -317,6 +488,5 @@ pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
             "origin",
             &spec,
         ]))
-    .await?;
-    Ok(json!({"commit":input.commit,"branch":input.branch,"remote":"origin"}))
+    .await
 }
