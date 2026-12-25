@@ -14,6 +14,8 @@ use tokio::{io::AsyncReadExt, process::Command};
 #[serde(tag = "code", content = "message", rename_all = "snake_case")]
 pub enum ToolError {
     InvalidParams(&'static str),
+    #[serde(rename = "invalid_params")]
+    InvalidDestination(String),
     InvalidCheckout(&'static str),
     RootNotAllowed(&'static str),
     GitError(String),
@@ -68,6 +70,8 @@ pub struct Diff {
     #[serde(default)]
     paths: Vec<PathBuf>,
     max_bytes: Option<usize>,
+    /// Byte offset returned as next_offset by a previous patch response; non-UTF-8 patches are rejected.
+    offset_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -208,6 +212,24 @@ impl Repo {
         .map_err(|_| ToolError::Timeout("Git timed out"))?
     }
 
+    async fn page(
+        &self,
+        args: &[&str],
+        paths: &[PathBuf],
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<u8>, bool)> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut child = self.command(args).args(paths).spawn().map_err(|e| {
+                ToolError::GitError(format!("Could not start Git ({:?})", e.kind()))
+            })?;
+            let bytes = read_page(&mut child, offset, limit).await?;
+            finish_page(&mut child, args, bytes, limit).await
+        })
+        .await
+        .map_err(|_| ToolError::Timeout("Git timed out"))?
+    }
+
     async fn read(&self, args: &[&str]) -> Result<String> {
         let (bytes, truncated) = self.run(args, &[], 4194304).await?;
         if truncated {
@@ -236,6 +258,64 @@ impl Repo {
             .await?;
         Ok(oid.trim().to_owned())
     }
+}
+
+async fn finish_page(
+    child: &mut tokio::process::Child,
+    args: &[&str],
+    mut bytes: Vec<u8>,
+    limit: usize,
+) -> Result<(Vec<u8>, bool)> {
+    if bytes.len() > limit {
+        bytes.truncate(limit);
+        trim_incomplete_utf8(&mut bytes)?;
+        let _ = child.kill().await;
+        return Ok((bytes, true));
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| ToolError::GitError("Could not wait for Git".into()))?;
+    validate_exit(args, status, &bytes)?;
+    Ok((bytes, false))
+}
+
+async fn read_page(
+    child: &mut tokio::process::Child,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or(ToolError::InternalError("Missing stdout"))?;
+    tokio::io::copy(
+        &mut (&mut stdout).take(offset as u64),
+        &mut tokio::io::sink(),
+    )
+    .await
+    .map_err(|_| ToolError::InternalError("Git read failed"))?;
+    let mut bytes = Vec::new();
+    stdout
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| ToolError::InternalError("Git read failed"))?;
+    Ok(bytes)
+}
+
+fn trim_incomplete_utf8(bytes: &mut Vec<u8>) -> Result<()> {
+    if let Err(error) = std::str::from_utf8(bytes)
+        && error.error_len().is_none()
+    {
+        bytes.truncate(error.valid_up_to());
+        if bytes.is_empty() {
+            return Err(ToolError::InvalidParams(
+                "max_bytes is too small for a UTF-8 character",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_exit(args: &[&str], status: std::process::ExitStatus, bytes: &[u8]) -> Result<()> {
@@ -274,13 +354,23 @@ const FLAGS: &[&str] = &[
 
 fn validate_diff(d: &Diff) -> Result<usize> {
     validate_comparison(&d.mode, d.base.as_deref())?;
+    if d.offset_bytes.is_some() && !matches!(d.format, Format::Patch) {
+        return Err(ToolError::InvalidParams(
+            "offset_bytes requires patch format",
+        ));
+    }
+    if d.offset_bytes.unwrap_or(0) > usize::MAX - LIMIT {
+        return Err(ToolError::InvalidParams("offset_bytes is too large"));
+    }
     output_limit(d.max_bytes, &d.paths)
 }
 
 fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf]) -> Result<usize> {
     let limit = max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
-        return Err(ToolError::InvalidParams("Expected 1..65536 bytes"));
+        return Err(ToolError::InvalidParams(
+            "max_bytes must be 1..65536; narrow paths for larger diffs",
+        ));
     }
     validate_paths(paths)?;
     Ok(limit)
@@ -297,7 +387,28 @@ pub async fn diff(roots: &[PathBuf], d: Diff) -> Result<Value> {
         Format::Patch => "--patch",
     });
     args.push("--");
-    let (bytes, truncated) = repo.run(&args, &d.paths, limit).await?;
+    diff_output(&repo, &args, &d.paths, d.format, d.offset_bytes, limit).await
+}
+
+async fn diff_output(
+    repo: &Repo,
+    args: &[&str],
+    paths: &[PathBuf],
+    format: Format,
+    offset: Option<usize>,
+    limit: usize,
+) -> Result<Value> {
+    if matches!(format, Format::Patch) {
+        let offset = offset.unwrap_or(0);
+        let (bytes, truncated) = repo.page(args, paths, offset, limit).await?;
+        let output = std::str::from_utf8(&bytes)
+            .map_err(|_| ToolError::InvalidParams("Diff contains non-UTF-8 bytes; narrow paths"))?;
+        let next = truncated.then_some(offset + bytes.len());
+        return Ok(
+            json!({"output":output,"bytes":bytes.len(),"truncated":truncated,"next_offset":next}),
+        );
+    }
+    let (bytes, truncated) = repo.run(args, paths, limit).await?;
     Ok(json!({"output":String::from_utf8_lossy(&bytes),"bytes":bytes.len(),"truncated":truncated}))
 }
 

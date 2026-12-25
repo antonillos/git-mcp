@@ -182,7 +182,7 @@ impl Server {
     )]
     async fn git_stage(
         &self,
-        Parameters(Checked(input)): Parameters<Checked<delivery::Paths>>,
+        Parameters(Checked(input)): Parameters<Checked<delivery::Stage>>,
     ) -> CallToolResult {
         let Some(input) = input else {
             return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));

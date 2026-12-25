@@ -7,6 +7,16 @@ import unittest
 
 
 class Registration(unittest.TestCase):
+    def test_fresh_registration_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            subprocess.run(["python3", "register.py", "/bin/git-mcp", tmp],
+                           env=env, check=True)
+            for name in ("config.toml", "opencode/opencode.json"):
+                content = (Path(tmp) / name).read_text()
+                self.assertIn("--root", content)
+                self.assertNotIn("--allow-write", content)
+
     def test_duplicate_registration_preserves_both_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
