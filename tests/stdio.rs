@@ -226,7 +226,7 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 8);
     let schema = &tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["inputSchema"];
     assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
     assert_eq!(schema["then"]["required"], json!(["base"]));
@@ -635,7 +635,7 @@ fn delivery_scope() {
     git(dir, &["init", "-b", "main"]);
     let mut c = Client::start(dir, true);
     let list = c.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
     for paths in [json!([]), json!([".."]), json!(["."]), json!(["/a"])] {
         c.reject("git_stage", json!({"directory":dir,"paths":paths}));
     }
@@ -958,4 +958,133 @@ fn linked_worktree() {
     assert_eq!(state["detached"], true);
     assert!(state["head"].is_string());
     c.reject("repo_inspect", json!({"directory":dir}));
+}
+
+#[test]
+fn remote_list_and_merge_preview_are_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    fs::write(dir.join("shared"), "base\n").unwrap();
+    git(dir, &["add", "shared"]);
+    git(dir, &["commit", "-m", "base"]);
+    git(dir, &["checkout", "-q", "-b", "feature"]);
+    fs::write(dir.join("shared"), "feature\n").unwrap();
+    fs::write(dir.join("feature-only"), "feature\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "feature"]);
+    let feature_oid = fs::read_to_string(dir.join(".git/refs/heads/feature")).unwrap();
+    git(dir, &["checkout", "-q", "main"]);
+    fs::write(dir.join("shared"), "other\n").unwrap();
+    git(dir, &["add", "shared"]);
+    git(dir, &["commit", "-m", "other"]);
+    git(dir, &["checkout", "-q", "-b", "clean", "main"]);
+    fs::write(dir.join("clean-only"), "clean\n").unwrap();
+    git(dir, &["add", "clean-only"]);
+    git(dir, &["commit", "-m", "clean"]);
+    let clean_oid = fs::read_to_string(dir.join(".git/refs/heads/clean")).unwrap();
+    git(dir, &["checkout", "-q", "main"]);
+    git(dir, &["worktree", "add", "--detach", "linked"]);
+    let linked = dir.join("linked");
+    git(
+        dir,
+        &[
+            "remote",
+            "add",
+            "secret",
+            "https://alice:pw@example.org/owner/repo.git",
+        ],
+    );
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let mut c = Client::new(dir);
+    let list = c.request("tools/list", json!({}));
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for name in ["repo_remote_list", "repo_fetch", "repo_merge_preview"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+    let remotes = c.ok("repo_remote_list", json!({"directory":dir}));
+    let entries = remotes["remotes"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{remotes}");
+    assert_eq!(entries[0]["name"], "secret");
+    assert_eq!(
+        entries[0]["fetch_url"],
+        "https://example.org/owner/repo.git"
+    );
+    assert!(!remotes.to_string().contains("alice:pw"));
+    assert_eq!(remotes["branch"], "main");
+    assert!(remotes["upstream"].is_null());
+    c.reject("repo_remote_list", json!({"directory":dir,"url":"x"}));
+    c.reject(
+        "repo_remote_list",
+        json!({"directory":dir.parent().unwrap()}),
+    );
+    c.reject("repo_remote_list", json!({"directory":dir.join(".git")}));
+    let mut detached = Client::new(&linked);
+    let state = detached.ok("repo_remote_list", json!({"directory":linked}));
+    assert!(state["branch"].is_null());
+    assert!(state["upstream"].is_null());
+    assert_eq!(state["remotes"].as_array().unwrap().len(), 1);
+    let preview = json!({"directory":dir,"commit":"refs/heads/feature"});
+    assert_ne!(
+        fs::read_to_string(dir.join(".git/refs/heads/feature")).unwrap(),
+        fs::read_to_string(dir.join(".git/refs/heads/main")).unwrap(),
+        "fixture requires diverged history"
+    );
+    let conflicted = c.ok("repo_merge_preview", preview);
+    assert_eq!(conflicted["clean"], false, "{conflicted}");
+    let main_oid = fs::read_to_string(dir.join(".git/refs/heads/main")).unwrap();
+    assert_eq!(conflicted["head"], main_oid.trim());
+    assert!(conflicted["tree"].as_str().unwrap().len() == 40);
+    let conflicts = conflicted["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["path"], "shared");
+    assert!(conflicts[0]["hunks"].as_u64().unwrap() >= 1);
+    let serialized = conflicted.to_string();
+    assert!(!serialized.contains("<<<<<<<"));
+    assert!(!serialized.contains("other"));
+    let tidy = c.ok(
+        "repo_merge_preview",
+        json!({"directory":dir,"commit":"clean"}),
+    );
+    assert_eq!(tidy["clean"], true);
+    assert_eq!(tidy["tree"].as_str().unwrap().len(), 40);
+    assert!(tidy["conflicts"].is_null());
+    c.reject(
+        "repo_merge_preview",
+        json!({"directory":dir,"commit":"--help"}),
+    );
+    c.reject(
+        "repo_merge_preview",
+        json!({"directory":dir,"commit":"missing-branch"}),
+    );
+    c.reject(
+        "repo_merge_preview",
+        json!({"directory":dir,"commit":"main","url":"extra"}),
+    );
+    c.reject(
+        "repo_merge_preview",
+        json!({"directory":dir.parent().unwrap(),"commit":"main"}),
+    );
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+    let main_after = fs::read_to_string(dir.join(".git/refs/heads/main")).unwrap();
+    assert_eq!(
+        main_after.trim(),
+        main_oid.trim(),
+        "refs/heads/main must stay untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".git/refs/heads/feature")).unwrap(),
+        feature_oid,
+        "refs/heads/feature must stay untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".git/refs/heads/clean")).unwrap(),
+        clean_oid,
+        "refs/heads/clean must stay untouched"
+    );
 }

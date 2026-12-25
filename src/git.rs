@@ -1,5 +1,6 @@
 pub mod delivery;
 pub mod pre_push;
+pub mod sync;
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;

@@ -96,7 +96,9 @@ access. Restart the client after editing its configuration.
 | `git_diff_check` | Find whitespace errors and leftover conflict markers. |
 | `git_pre_push_check` | Check outgoing signatures and fingerprint the committed tree with SHA-256. |
 | `repo_root_plan` | Preview how to register another directory. |
-
+| `repo_remote_list` | List configured remotes with credential-free URLs and the current upstream. |
+| `repo_fetch` | Fetch from a remote or an HTTPS/SSH URL into remote-tracking refs only. |
+| `repo_merge_preview` | Preview merging a commit into HEAD and report conflicts by path and hunk count. |
 ### Inspect a checkout
 
 Pass the absolute checkout or worktree root as `directory` for Git operations.
@@ -180,6 +182,34 @@ of 512 outgoing commits, 100,000 tree entries, 512 MiB of blob data and
 Use the returned HEAD when calling `git_push` and inspect the worktree
 separately with `repo_inspect` if you require a clean checkout.
 
+### Sync a fork with upstream
+
+The three fetch-and-merge tools are read-only and never require write
+access. `repo_remote_list` lists configured remotes with fetch and push
+URLs stripped of embedded credentials, the current branch and its
+upstream tracking ref. `repo_fetch` updates remote-tracking refs and
+`FETCH_HEAD` only; the worktree and index stay untouched. It accepts a
+remote name from `repo_remote_list` or an HTTPS or SSH URL argument,
+refuses `file://` and other local schemes, and rejects refspecs whose
+destination lies outside `refs/remotes/`. Refspecs are optional: a bare
+`remote` or `url` fetch uses the configured refspec, and an explicit
+`refspec` must be `src:dst` with `dst` below `refs/remotes/`.
+`repo_merge_preview` runs `git merge-tree --write-tree` of HEAD against
+a commit without touching the worktree or index and reports a clean
+flag, the merged tree ID and, on conflict, the conflicted paths with
+per-conflict hunk counts. Patch content is never emitted.
+
+Resolving conflicts stays agent-side by design: read the conflicted
+paths, edit the working files, and stage real content with `git_stage`.
+A typical fork-sync sequence:
+
+`repo_inspect` (clean tree required) → `repo_remote_list` →
+`repo_fetch` upstream → `repo_merge_preview` `<upstream/main>` →
+[agent resolves conflicts if any] → `git_stage` → `git_commit`
+(signed) → `git_pre_push_check` → `git_push`. Re-run
+`repo_merge_preview` after fetching to confirm the merge is clean
+before staging.
+
 ### Results and errors
 
 The `detached` flag is true only for detached HEAD. A new branch without
@@ -192,6 +222,36 @@ tool result arrives.
 All tool results expose JSON in `structuredContent`. Tool failures set
 `isError: true` and provide `error.code` and `error.message`. Invalid RPC
 requests may instead produce a JSON-RPC error before tool dispatch.
+
+## Syncing a fork
+
+Read-only tools let an agent preview and plan an upstream sync; the checkout
+stays untouched until the usual delivery tools run.
+
+Use `repo_remote_list` to list configured remotes with credential-free fetch
+and push URLs, the current branch and its configured upstream tracking ref:
+`{"directory":"/absolute/checkout"}`.
+
+Use `repo_fetch` to update remote-tracking refs without touching the worktree
+or index. Pass a remote name from `repo_remote_list` or an HTTPS or SSH
+repository URL as `url`; pass an optional `refspec` of the form
+`src:refs/remotes/<name>/<branch>`. Destinations outside `refs/remotes`
+are refused. A plain fetch applies the remote's configured refspecs. The
+response reports new or updated tracking refs and the FETCH_HEAD commit.
+Fetching writes only refs under `refs/remotes` and `.git/FETCH_HEAD`; the
+tool needs no write scope.
+
+Use `repo_merge_preview` to test a merge of a commit into HEAD offline:
+`{"directory":"/absolute/checkout","commit":"upstream/main"}`. It runs
+`git merge-tree --write-tree` and returns `clean`, the merged `tree` ID
+and, on conflict, conflicted paths with completed hunk counts. Patch content
+is never emitted. Neither the worktree nor the index changes.
+
+The documented fork-sync sequence keeps conflict resolution agent-side by
+design: repo_inspect (clean tree required) -> repo_remote_list ->
+repo_fetch upstream -> repo_merge_preview upstream/main -> resolve any
+conflicts yourself -> git_stage -> git_commit (signed) -> git_pre_push_check
+-> git_push.
 
 ## Optional delivery tools
 

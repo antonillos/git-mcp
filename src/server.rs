@@ -1,3 +1,4 @@
+use crate::git::sync;
 use crate::git::{self, Diff, Inspect};
 use crate::git::{delivery, pre_push};
 use clap::Parser;
@@ -192,6 +193,75 @@ impl Server {
             ));
         };
         git::check(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "List configured remotes with credential-free fetch and push URLs, the current branch and its upstream tracking ref. Read-only: never touches the worktree, index or refs.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_remote_list(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<sync::Remotes>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        git::sync::remote_list(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Fetch from a configured remote or an HTTPS/SSH URL. Updates only remote-tracking refs under refs/remotes and .git/FETCH_HEAD; the worktree and index stay untouched. refspec is optional src:dst and must write below refs/remotes; other destinations are refused. Fetch failure never reports Git stderr.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_fetch(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<sync::Fetch>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        git::sync::fetch(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Preview merging a commit into HEAD without touching the worktree or index. Returns clean, the merged tree ID and, on conflict, conflicted paths with hunk counts; patch content is never emitted.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_merge_preview(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<sync::Preview>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        git::sync::merge_preview(&self.roots, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)
