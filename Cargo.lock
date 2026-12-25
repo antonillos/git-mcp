@@ -542,6 +542,7 @@ dependencies = [
  "clap",
  "ed25519-compact",
  "gix",
+ "gix-utils",
  "rmcp",
  "serde",
  "serde_json",

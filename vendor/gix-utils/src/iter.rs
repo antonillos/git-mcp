@@ -17,13 +17,15 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         let mut res = Vec::with_capacity(self.size);
         let mut items_left = self.size;
-        for item in &mut self.inner {
+        let _ = std::iter::from_fn(|| self.inner.next()).try_for_each(|item| {
             res.push(item);
             items_left -= 1;
             if items_left == 0 {
-                break;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
-        }
+        });
         (!res.is_empty()).then_some(res)
     }
 }

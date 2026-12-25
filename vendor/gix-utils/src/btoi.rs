@@ -24,7 +24,7 @@ pub struct ParseIntegerError {
     kind: ErrorKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ErrorKind {
     Empty,
     InvalidDigit,
@@ -34,12 +34,13 @@ enum ErrorKind {
 
 impl ParseIntegerError {
     fn desc(&self) -> &str {
-        match self.kind {
-            ErrorKind::Empty => "cannot parse integer without digits",
-            ErrorKind::InvalidDigit => "invalid digit found in slice",
-            ErrorKind::Overflow => "number too large to fit in target type",
-            ErrorKind::Underflow => "number too small to fit in target type",
-        }
+        const DESCRIPTIONS: [&str; 4] = [
+            "cannot parse integer without digits",
+            "invalid digit found in slice",
+            "number too large to fit in target type",
+            "number too small to fit in target type",
+        ];
+        DESCRIPTIONS[self.kind as usize]
     }
 }
 
@@ -107,47 +108,7 @@ pub fn to_unsigned<I: MinNumTraits>(bytes: &[u8]) -> Result<I, ParseIntegerError
 /// assert_eq!(Ok(42), to_unsigned_with_radix(b"101010", 2));
 /// ```
 pub fn to_unsigned_with_radix<I: MinNumTraits>(bytes: &[u8], radix: u32) -> Result<I, ParseIntegerError> {
-    assert!(
-        (2..=36).contains(&radix),
-        "radix must lie in the range 2..=36, found {radix}"
-    );
-
-    let base = I::from_u32(radix).expect("radix can be represented as integer");
-
-    if bytes.is_empty() {
-        return Err(ParseIntegerError { kind: ErrorKind::Empty });
-    }
-
-    let mut result = I::ZERO;
-
-    for &digit in bytes {
-        let x = match char::from(digit).to_digit(radix).and_then(I::from_u32) {
-            Some(x) => x,
-            None => {
-                return Err(ParseIntegerError {
-                    kind: ErrorKind::InvalidDigit,
-                });
-            }
-        };
-        result = match result.checked_mul(base) {
-            Some(result) => result,
-            None => {
-                return Err(ParseIntegerError {
-                    kind: ErrorKind::Overflow,
-                });
-            }
-        };
-        result = match result.checked_add(x) {
-            Some(result) => result,
-            None => {
-                return Err(ParseIntegerError {
-                    kind: ErrorKind::Overflow,
-                });
-            }
-        };
-    }
-
-    Ok(result)
+    parse_digits(bytes, radix, radix_base(radix), I::checked_add, ErrorKind::Overflow)
 }
 
 /// Converts a byte slice to an integer.
@@ -215,57 +176,46 @@ pub fn to_signed<I: MinNumTraits>(bytes: &[u8]) -> Result<I, ParseIntegerError> 
 /// assert_eq!(Ok(-42), to_signed_with_radix(b"-101010", 2));
 /// ```
 pub fn to_signed_with_radix<I: MinNumTraits>(bytes: &[u8], radix: u32) -> Result<I, ParseIntegerError> {
+    let base = radix_base(radix);
+    match bytes {
+        [b'-', digits @ ..] => parse_digits(digits, radix, base, I::checked_sub, ErrorKind::Underflow),
+        [b'+', digits @ ..] => to_unsigned_with_radix(digits, radix),
+        [] => Err(ParseIntegerError { kind: ErrorKind::Empty }),
+        _ => to_unsigned_with_radix(bytes, radix),
+    }
+}
+
+#[track_caller]
+fn radix_base<I: MinNumTraits>(radix: u32) -> I {
     assert!(
         (2..=36).contains(&radix),
         "radix must lie in the range 2..=36, found {radix}"
     );
+    I::from_u32(radix).expect("radix can be represented as integer")
+}
 
-    let base = I::from_u32(radix).expect("radix can be represented as integer");
-
-    if bytes.is_empty() {
-        return Err(ParseIntegerError { kind: ErrorKind::Empty });
-    }
-
-    let digits = match bytes[0] {
-        b'+' => return to_unsigned_with_radix(&bytes[1..], radix),
-        b'-' => &bytes[1..],
-        _ => return to_unsigned_with_radix(bytes, radix),
-    };
-
+fn parse_digits<I: MinNumTraits>(
+    digits: &[u8],
+    radix: u32,
+    base: I,
+    accumulate: impl Fn(I, I) -> Option<I>,
+    limit: ErrorKind,
+) -> Result<I, ParseIntegerError> {
     if digits.is_empty() {
         return Err(ParseIntegerError { kind: ErrorKind::Empty });
     }
-
-    let mut result = I::ZERO;
-
-    for &digit in digits {
-        let x = match char::from(digit).to_digit(radix).and_then(I::from_u32) {
-            Some(x) => x,
-            None => {
-                return Err(ParseIntegerError {
-                    kind: ErrorKind::InvalidDigit,
-                });
-            }
-        };
-        result = match result.checked_mul(base) {
-            Some(result) => result,
-            None => {
-                return Err(ParseIntegerError {
-                    kind: ErrorKind::Underflow,
-                });
-            }
-        };
-        result = match result.checked_sub(x) {
-            Some(result) => result,
-            None => {
-                return Err(ParseIntegerError {
-                    kind: ErrorKind::Underflow,
-                });
-            }
-        };
-    }
-
-    Ok(result)
+    digits.iter().try_fold(I::ZERO, |result, &digit| {
+        let digit = char::from(digit)
+            .to_digit(radix)
+            .and_then(I::from_u32)
+            .ok_or(ParseIntegerError {
+                kind: ErrorKind::InvalidDigit,
+            })?;
+        result
+            .checked_mul(base)
+            .and_then(|scaled| accumulate(scaled, digit))
+            .ok_or(ParseIntegerError { kind: limit })
+    })
 }
 
 /// minimal subset of traits used by [`to_signed_with_radix`] and [`to_unsigned_with_radix`]

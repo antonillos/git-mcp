@@ -16,6 +16,8 @@ use tokio::{io::AsyncReadExt, process::Command};
 pub enum ToolError {
     InvalidParams(&'static str),
     #[serde(rename = "invalid_params")]
+    InvalidLimit(String),
+    #[serde(rename = "invalid_params")]
     InvalidDestination(String),
     InvalidCheckout(&'static str),
     RootNotAllowed(&'static str),
@@ -95,7 +97,7 @@ pub struct Check {
 }
 
 pub async fn check(roots: &[PathBuf], input: Check) -> Result<Value> {
-    let limit = output_limit(input.max_bytes, &input.paths)?;
+    let limit = output_limit(input.max_bytes, &input.paths, false)?;
     let repo = Repo::open(roots, &input.directory).await?;
     let mut args = FLAGS.to_vec();
     if matches!(input.mode, CheckMode::Staged) {
@@ -367,15 +369,20 @@ fn validate_diff(d: &Diff) -> Result<usize> {
     if d.offset_bytes.unwrap_or(0) > usize::MAX - LIMIT {
         return Err(ToolError::InvalidParams("offset_bytes is too large"));
     }
-    output_limit(d.max_bytes, &d.paths)
+    output_limit(d.max_bytes, &d.paths, matches!(d.format, Format::Patch))
 }
 
-fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf]) -> Result<usize> {
+fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf], patch: bool) -> Result<usize> {
     let limit = max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
-        return Err(ToolError::InvalidParams(
-            "max_bytes must be 1..65536; narrow paths for larger diffs",
-        ));
+        let pagination = if patch {
+            "; use next_offset as offset_bytes for patch pagination"
+        } else {
+            ""
+        };
+        return Err(ToolError::InvalidLimit(format!(
+            "max_bytes {limit} must be 1..65536; narrow paths{pagination}"
+        )));
     }
     validate_paths(paths)?;
     Ok(limit)

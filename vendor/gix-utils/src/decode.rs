@@ -12,11 +12,15 @@ pub fn leb64_from_read(mut r: impl Read) -> Result<(u64, usize), std::io::Error>
         r.read_exact(&mut byte)?;
         c = byte[0];
         i += 1;
-        value = value
-            .checked_add(1)
-            .and_then(|value| value.checked_shl(7))
-            .and_then(|value| value.checked_add(u64::from(c) & 0x7f))
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "LEB64 value overflowed"))?;
+        value = extend_value(value, c)?;
     }
     Ok((value, i))
+}
+
+fn extend_value(value: u64, byte: u8) -> std::io::Result<u64> {
+    value
+        .checked_add(1)
+        .and_then(|value| value.checked_shl(7))
+        .and_then(|value| value.checked_add(u64::from(byte) & 0x7f))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "LEB64 value overflowed"))
 }

@@ -67,6 +67,18 @@ where
     }
 }
 
+impl<I: Iterator, EFN: FnOnce() -> E, E> IterWithErr<'_, I, EFN> {
+    fn next_inner(&mut self) -> Option<Result<I::Item, E>> {
+        match self.inner.next() {
+            Some(next) => Some(Ok(next)),
+            None => {
+                self.make_err = None;
+                None
+            }
+        }
+    }
+}
+
 impl<I, EFN, E> Iterator for IterWithErr<'_, I, EFN>
 where
     I: Iterator,
@@ -79,13 +91,7 @@ where
         if self.should_interrupt.load(Ordering::Relaxed) {
             return self.make_err.take().map(|f| Err(f()));
         }
-        match self.inner.next() {
-            Some(next) => Some(Ok(next)),
-            None => {
-                self.make_err = None;
-                None
-            }
-        }
+        self.next_inner()
     }
 }
 

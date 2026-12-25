@@ -11,7 +11,7 @@ pub fn precompose(s: Cow<'_, str>) -> Cow<'_, str> {
 }
 
 fn precompose_impl<const IS_PATH: bool>(s: Cow<'_, str>) -> Cow<'_, str> {
-    use unicode_normalization::{IsNormalized, char, is_nfc_quick};
+    use unicode_normalization::{IsNormalized, is_nfc_quick};
     if s.is_ascii() {
         return s;
     }
@@ -31,32 +31,35 @@ fn precompose_impl<const IS_PATH: bool>(s: Cow<'_, str>) -> Cow<'_, str> {
         if !IS_PATH {
             return s;
         }
-        // Split only when conversion can fail: ASCII separators already keep BMP compositions independent.
-        let mut out: Option<String> = None;
-        let mut offset = 0;
-        #[cfg(windows)]
-        let components = s.split_inclusive(['/', '\\']);
-        #[cfg(not(windows))]
-        let components = s.split_inclusive('/');
-        for component in components {
-            match precompose(component.into()) {
-                Cow::Borrowed(component) => {
-                    if let Some(out) = &mut out {
-                        out.push_str(component);
-                    }
-                }
-                Cow::Owned(component) => out
-                    .get_or_insert_with(|| {
-                        let mut out = String::with_capacity(s.len());
-                        out.push_str(&s[..offset]);
-                        out
-                    })
-                    .push_str(&component),
-            }
-            offset += component.len();
-        }
-        return out.map_or(s, Cow::Owned);
+        let composed = precompose_components(&s);
+        return composed.map_or(s, Cow::Owned);
     }
+    precompose_bmp(s)
+}
+
+fn precompose_components(s: &str) -> Option<String> {
+    // Split only when conversion can fail: ASCII separators already keep BMP compositions independent.
+    #[cfg(windows)]
+    let mut components = s.split_inclusive(['/', '\\']);
+    #[cfg(not(windows))]
+    let mut components = s.split_inclusive('/');
+    let mut offset = 0;
+    let (prefix_len, first) = components.find_map(|component| {
+        let prefix_len = offset;
+        offset += component.len();
+        precomposed_owned(component).map(|composed| (prefix_len, composed))
+    })?;
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..prefix_len]);
+    out.push_str(&first);
+    for component in components {
+        out.push_str(&precompose(component.into()));
+    }
+    Some(out)
+}
+
+fn precompose_bmp(s: Cow<'_, str>) -> Cow<'_, str> {
+    use unicode_normalization::char;
 
     /// Compose filesystem-decomposed characters without the canonical reordering that full NFC performs.
     /// Non-composable combining marks must retain their byte order to keep matching index entries.
@@ -143,17 +146,22 @@ pub fn precompose_path(path: Cow<'_, Path>) -> Cow<'_, Path> {
     }
 }
 
+fn precomposed_owned(input: &str) -> Option<String> {
+    if let Cow::Owned(composed) = precompose(input.into()) {
+        Some(composed)
+    } else {
+        None
+    }
+}
+
 /// Return the precomposed version of `name`, or `name` itself if it contained illformed unicode,
 /// or if the unicode version didn't contains decomposed unicode.
 /// Otherwise, similar to [`precompose()`]
 pub fn precompose_os_string(name: Cow<'_, OsStr>) -> Cow<'_, OsStr> {
-    match name.to_str() {
-        None => name,
-        Some(maybe_decomposed) => match precompose(maybe_decomposed.into()) {
-            Cow::Borrowed(_) => name,
-            Cow::Owned(precomposed) => Cow::Owned(precomposed.into()),
-        },
-    }
+    let Some(input) = name.to_str() else {
+        return name;
+    };
+    precomposed_owned(input).map_or(name, |composed| Cow::Owned(composed.into()))
 }
 
 /// Return the precomposed version of `s`, or `s` itself if it contained illformed unicode,
@@ -162,11 +170,8 @@ pub fn precompose_os_string(name: Cow<'_, OsStr>) -> Cow<'_, OsStr> {
 #[cfg(feature = "bstr")]
 pub fn precompose_bstr(s: Cow<'_, bstr::BStr>) -> Cow<'_, bstr::BStr> {
     use bstr::ByteSlice;
-    match s.to_str().ok() {
-        None => s,
-        Some(maybe_decomposed) => match precompose(maybe_decomposed.into()) {
-            Cow::Borrowed(_) => s,
-            Cow::Owned(precomposed) => Cow::Owned(precomposed.into()),
-        },
-    }
+    let Some(input) = s.to_str().ok() else {
+        return s;
+    };
+    precomposed_owned(input).map_or(s, |composed| Cow::Owned(composed.into()))
 }

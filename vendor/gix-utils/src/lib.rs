@@ -49,6 +49,9 @@ pub mod str;
 ///
 pub mod btoi;
 
+#[cfg(test)]
+mod tests;
+
 /// Byte-string conversion utilities.
 #[cfg(feature = "bstr")]
 mod bstr;

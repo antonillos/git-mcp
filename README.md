@@ -126,11 +126,15 @@ a base. Use a simple ASCII ref or commit ID. Up to 64 literal relative paths
 are allowed. Untracked files are excluded from diffs. Renames appear as
 deletion and addition. Submodules are ignored throughout.
 
-Output includes text, raw byte count and truncated. The default cap is
-16 KiB, configurable from 1 to 65536 bytes before UTF-8 conversion. Invalid
-bytes are replaced in diffs. Narrow paths for incomplete output. Metadata
-must be UTF-8 and fit 4 MiB. Each Git process has a 15 second timeout.
-Multiple commands do not form an atomic snapshot.
+Output includes text, raw byte count and `truncated`. The default cap is
+16 KiB, configurable from 1 to 65536 bytes before UTF-8 conversion. Stat
+output is capped and may be truncated; invalid UTF-8 bytes are replaced. Narrow
+paths if it is incomplete. Patch output requires UTF-8. For a truncated patch,
+pass `next_offset` as `offset_bytes` to retrieve the next page while the diff
+remains unchanged. Pages end on UTF-8 character boundaries; a cap too small
+for the next character is rejected. Non-UTF-8 patches are rejected; narrow
+paths or use stat. Metadata must be UTF-8 and fit 4 MiB. Each Git process has
+a 15 second timeout. Multiple commands do not form an atomic snapshot.
 
 ### Check a diff
 

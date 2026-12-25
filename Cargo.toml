@@ -20,6 +20,7 @@ tempfile = "3"
 toml_edit = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
+gix-utils = { path = "vendor/gix-utils" }
 tempfile = "3"
 
 [patch.crates-io]

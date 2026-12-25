@@ -22,15 +22,22 @@ pub mod pipe {
         buf: BytesMut,
     }
 
+    impl Reader {
+        fn receive_if_empty(&mut self) -> io::Result<Option<()>> {
+            if !self.buf.is_empty() {
+                return Ok(Some(()));
+            }
+            self.channel
+                .recv()
+                .ok()
+                .transpose()
+                .map(|received| received.map(|buf| self.buf = buf))
+        }
+    }
+
     impl io::BufRead for Reader {
         fn fill_buf(&mut self) -> io::Result<&[u8]> {
-            if self.buf.is_empty() {
-                match self.channel.recv() {
-                    Ok(Ok(buf)) => self.buf = buf,
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => {}
-                }
-            }
+            self.receive_if_empty()?;
             Ok(&self.buf)
         }
 
@@ -43,12 +50,8 @@ pub mod pipe {
         fn read(&mut self, mut out: &mut [u8]) -> io::Result<usize> {
             let mut written = 0;
             while !out.is_empty() {
-                if self.buf.is_empty() {
-                    match self.channel.recv() {
-                        Ok(Ok(buf)) => self.buf = buf,
-                        Ok(Err(err)) => return Err(err),
-                        Err(_) => break,
-                    }
+                if self.receive_if_empty()?.is_none() {
+                    break;
                 }
                 let bytes_to_write = self.buf.len().min(out.len());
                 let (to_write, rest) = out.split_at_mut(bytes_to_write);

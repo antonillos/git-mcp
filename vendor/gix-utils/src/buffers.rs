@@ -46,9 +46,6 @@ impl WithForeignSource<'_, '_> {
     }
     /// Obtain `(source, destination)`, which reads from the read-only source exactly once.
     pub fn src_and_dest(&mut self) -> (&[u8], &mut Vec<u8>) {
-        match self.ro_src {
-            Some(src) => (src, &mut self.dest),
-            None => (self.src, &mut self.dest),
-        }
+        (self.ro_src.unwrap_or(self.src), &mut self.dest)
     }
 }
