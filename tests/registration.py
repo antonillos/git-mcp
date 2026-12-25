@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -66,6 +67,67 @@ class Registration(unittest.TestCase):
                            env=env, check=True)
             self.assertIn('"/a,}"', config.read_text())
             self.assertIn('"/b, ]"', config.read_text())
+
+    def write_opencode_command(self, root, *args):
+        config = root / "opencode" / "opencode.json"
+        config.parent.mkdir()
+        entry = {"type": "local", "command": ["/bin/git-mcp", *args]}
+        config.write_text(json.dumps({"mcp": {"git-mcp": entry}}))
+        return config
+
+    def test_interleaved_opencode_arguments_are_normalized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            other = root / "other"
+            other.mkdir()
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            flags = [f"--allow-write={root}", f"--allow-write={other}"]
+            config = self.write_opencode_command(root, "--root", str(root), flags[0],
+                                                 "--root", str(other), flags[1])
+            subprocess.run(["python3", "register.py", "/bin/git-mcp", root],
+                           env=env, check=True)
+            entry = json.loads(config.read_text())["mcp"]["git-mcp"]
+            self.assertEqual(entry["command"], ["/bin/git-mcp", *flags,
+                                                "--root", str(root), "--root", str(other)])
+
+    def test_interleaved_opencode_registration_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            config = self.write_opencode_command(root, "--root", str(root), "--allow-write")
+            command = ["python3", "register.py", "/bin/git-mcp", root]
+            subprocess.run(command, env=env, check=True)
+            generated = config.read_text()
+            subprocess.run(command, env=env, check=True)
+            self.assertEqual(config.read_text(), generated)
+
+    def test_interleaved_opencode_rejects_unknown_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            config = self.write_opencode_command(root, "--root", str(root),
+                                                 "--allow-write", "--unknown")
+            original = config.read_text()
+            result = subprocess.run(["python3", "register.py", "/bin/git-mcp", root],
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unexpected git-mcp command", result.stderr)
+            self.assertEqual(config.read_text(), original)
+
+    def test_interleaved_opencode_requires_all_existing_roots_to_enable_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            other = root / "other"
+            other.mkdir()
+            env = dict(os.environ, CODEX_HOME=tmp, XDG_CONFIG_HOME=tmp)
+            config = self.write_opencode_command(root, "--root", str(root),
+                                                 f"--allow-write={root}", "--root", str(other))
+            original = config.read_text()
+            result = subprocess.run(["python3", "register.py", "/bin/git-mcp", "--allow-write", root],
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("List every existing root explicitly to enable writes", result.stderr)
+            self.assertEqual(config.read_text(), original)
 
     def test_worktree_scope(self):
         with tempfile.TemporaryDirectory() as tmp:

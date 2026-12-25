@@ -11,13 +11,25 @@ NAME = "git-mcp"
 
 
 def arguments(command, args, binary, roots, write):
+    unexpected = "Unexpected git-mcp command. Review the existing registration."
+    if Path(command).name != NAME:
+        raise ValueError(unexpected)
     enabled = []
-    while args and args[0].split("=")[0] == "--allow-write":
-        enabled.append(args[0])
-        args = args[1:]
-    if Path(command).name != NAME or len(args) % 2 or any(x != "--root" for x in args[::2]):
-        raise ValueError("Unexpected git-mcp command. Review the existing registration.")
-    previous = args[1::2]
+    previous = []
+    tokens = iter(args)
+    for flag in tokens:
+        if flag == "--root":
+            root = next(tokens, None)
+            if not root or root.startswith("-"):
+                raise ValueError(unexpected)
+            previous.append(root)
+        elif flag == "--allow-write" or flag.startswith("--allow-write="):
+            enabled.append(flag)
+        else:
+            raise ValueError(unexpected)
+    for flags in (enabled, write):
+        if "--allow-write" in flags and any(flag.startswith("--allow-write=") for flag in flags):
+            raise ValueError(unexpected)
     merged = dict.fromkeys(previous + roots)
     if "--allow-write" in write and set(previous) - set(roots):
         raise ValueError("List every existing root explicitly to enable writes")
