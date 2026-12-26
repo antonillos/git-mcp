@@ -36,7 +36,7 @@ jobs:
       - run: rustup component add llvm-tools-preview rustfmt clippy
       - name: Verify formatting, Clippy, tests and the CRAP gate
         run: |
-          cargo-mcp verify --directory . --locked --all-targets --deny-warnings --crap
+          cargo-mcp verify --directory "${{ github.workspace }}" --locked --all-targets --deny-warnings --crap
       - uses: actions/upload-artifact@v6
         if: always()
         with:
