@@ -226,7 +226,7 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 11);
     let schema = &tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["inputSchema"];
     assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
     assert_eq!(schema["then"]["required"], json!(["base"]));
@@ -635,7 +635,7 @@ fn delivery_scope() {
     git(dir, &["init", "-b", "main"]);
     let mut c = Client::start(dir, true);
     let list = c.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
     for paths in [json!([]), json!([".."]), json!(["."]), json!(["/a"])] {
         c.reject("git_stage", json!({"directory":dir,"paths":paths}));
     }
@@ -707,7 +707,8 @@ case "$*" in
   *ProxyCommand*) touch evil-side-effect; exit 1 ;;
   *-G*other-alias*) echo 'hostname non-github.example' ;;
   *-G*) echo 'hostname github.com' ;;
-  *git-receive-pack*) exec git-receive-pack remote.git ;;
+  *git-receive-pack*) echo attempt >> .git/push-attempts; exec git-receive-pack remote.git ;;
+  *git-upload-pack*) if [ -f .git/block-verification ]; then exit 1; fi; exec git-upload-pack remote.git ;;
   *) echo "Hi owner! You've successfully authenticated, but GitHub does not provide shell access." >&2; exit 1 ;;
 esac
 "#).unwrap();
@@ -742,10 +743,12 @@ esac
     fs::write(dir.join("a"), "content").unwrap();
     let stage = json!({"directory":dir,"paths":["a"]});
     assert_eq!(c.ok("git_stage", stage)["ok"], true);
-    let result = c.ok(
-        "git_commit",
-        json!({"directory":dir,"message":"test: sign fixture"}),
-    );
+    let snapshot = c.ok("repo_snapshot", json!({"directory":dir,"token_only":true}));
+    let commit = json!({"directory":dir,"message":"test: sign fixture","expected_snapshot":snapshot["snapshot"]});
+    fs::write(dir.join("a"), "changed").unwrap();
+    c.reject("git_commit", commit.clone());
+    fs::write(dir.join("a"), "content").unwrap();
+    let result = c.ok("git_commit", commit);
     assert_eq!(result["verified"], true, "{result}");
     let oid = &result["commit"];
     assert_eq!(
@@ -867,14 +870,28 @@ esac
         bad["dry_run"] = json!(true);
         c.reject("git_push", bad);
     }
+    let mut push = push;
+    push["verify_remote"] = json!(true);
     let mut dry = push.clone();
     dry["dry_run"] = json!(true);
     let preview = c.ok("git_push", dry);
     assert!(preview["dry_run"].as_bool().unwrap());
     assert!(!dir.join("remote.git/refs/heads/main").exists());
-    let delivered = c.ok("git_push", push);
+    let delivered = c.ok("git_push", push.clone());
     assert_eq!(delivered["commit"], *oid);
+    assert_eq!(delivered["remote_verified"], true);
     assert_eq!(preview["preflight"], delivered["preflight"]);
+    fs::write(dir.join(".git/block-verification"), "").unwrap();
+    let uncertain = c.call("git_push", push);
+    assert_eq!(uncertain["result"]["isError"], true, "{uncertain}");
+    let message = uncertain["result"]["structuredContent"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("Push completed"));
+    assert_eq!(
+        fs::read_to_string(dir.join(".git/push-attempts")).unwrap(),
+        "attempt\nattempt\n"
+    );
     assert_eq!(
         fs::read_to_string(dir.join("remote.git/refs/heads/main"))
             .unwrap()

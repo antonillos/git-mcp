@@ -544,6 +544,7 @@ dependencies = [
  "gix",
  "gix-utils",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

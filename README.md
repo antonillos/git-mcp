@@ -92,7 +92,9 @@ access. Restart the client after editing its configuration.
 | Read-only tool | Purpose |
 | --- | --- |
 | `repo_inspect` | Check the branch, HEAD, status and optional diff stats. |
-| `repo_diff` | Compare tracked files and request a patch or summary. |
+| `repo_diff` | Compare tracked files with stat, patch, manifest or triage hunks. |
+| `repo_snapshot`, `repo_validate_snapshot` | Capture and validate checkout state. |
+| `repo_log`, `repo_show`, `repo_blame`, `repo_worktrees` | Inspect bounded history and worktree inventory. |
 | `git_diff_check` | Find whitespace errors and leftover conflict markers. |
 | `git_pre_push_check` | Check outgoing signatures and fingerprint the committed tree with SHA-256. |
 | `repo_root_plan` | Preview how to register another directory. |
@@ -111,7 +113,7 @@ A linked worktree may share Git metadata outside that directory.
 HEAD (null before the first commit), optional resolved base and status counts.
 A tracked path can be staged and unstaged but counts once in changed.
 Conflicts and individual untracked files count separately. Summary adds
-staged and unstaged shortstats. Base resolution does not change those views.
+staged and unstaged shortstats. Base resolution does not change those views. Set `compact: true` to omit the directory, null base and empty requested shortstats while retaining branch, HEAD, status counts and populated fields.
 
 ### Compare changes
 
@@ -129,12 +131,58 @@ deletion and addition. Submodules are ignored throughout.
 Output includes text, raw byte count and `truncated`. The default cap is
 16 KiB, configurable from 1 to 65536 bytes before UTF-8 conversion. Stat
 output is capped and may be truncated; invalid UTF-8 bytes are replaced. Narrow
-paths if it is incomplete. Patch output requires UTF-8. For a truncated patch,
-pass `next_offset` as `offset_bytes` to retrieve the next page while the diff
-remains unchanged. Pages end on UTF-8 character boundaries; a cap too small
+paths if it is incomplete. Patch output requires UTF-8. Pages end on UTF-8 character boundaries; a cap too small
 for the next character is rejected. Non-UTF-8 patches are rejected; narrow
 paths or use stat. Metadata must be UTF-8 and fit 4 MiB. Each Git process has
 a 15 second timeout. Multiple commands do not form an atomic snapshot.
+
+### Snapshots, manifests and history
+
+`repo_snapshot` captures checkout state; `token_only: true` omits status inventory. Validate the token with `repo_validate_snapshot` after review and before staging. Tokens can be validated across server processes. Advisory `changed_paths` depend on the same-process cache and may be absent or truncated. `since_snapshot` filters the current diff to paths changed since the earlier cached snapshot and intersects any requested path scope. It does not generate reverse deltas or review unchanged paths.
+
+`repo_diff` manifest returns `columns` and `entries` rows `[path,status,old_mode,new_mode,old_oid,new_oid]`; missing OIDs are null. Worktree OIDs hash raw bytes and may differ from staged Git blobs after filters. Narrow paths if truncated. `hunks` retains changed lines and headers for triage only; review the complete patch and relevant files. For cached patch pagination set `paginate: true`, then pass `next_cursor` as `cursor` with only `directory` and optional `max_bytes`. Cursors expire and reject changed source or scope. On older servers use `next_offset` as `offset_bytes` while the diff remains unchanged.
+
+`repo_log` returns up to 100 commits. `repo_show` reads a bounded commit patch or UTF-8 file; file content is limited to 4 MiB. `repo_show` and `repo_blame` support ranges of at most 1000 lines. `repo_worktrees` lists worktrees. Check truncation; paginate commit patches with `next_offset` as `offset_bytes`.
+
+A snapshot is evidence, not authorization. Any staged, unstaged or untracked change invalidates affected review evidence. Stage only approved scope, compare the complete staged manifest to reviewed evidence, accounting for filters, and capture a NEW staged snapshot for `git_commit` `expected_snapshot`. Older servers require equivalent complete review and state checks.
+
+### Operational limits and benchmarking
+
+Use a manifest to inventory changed tracked paths and compare their modes and
+object IDs; it does not replace patch review. Use a snapshot to validate the
+checkout state across a review. Capture and validation hash tracked and
+untracked working files across the checkout, so revalidation can increase
+latency. Neither operation provides an atomic snapshot against concurrent
+edits; avoid concurrent changes and repeat affected review if state changes.
+
+Snapshots require Unix file access and UTF-8 paths, with up to 4 MiB per
+metadata read and 512 MiB of regular-file content in total. Status inventory
+is limited to 64 paths and 12 KiB. The same-process snapshot cache holds eight
+entries; `since_snapshot` requires the earlier cached state only when the token
+differs from the current state, and accepts at most 64 changed paths after
+intersection with the requested path scope. Manifest worktree blob hashing is limited to 16 MiB per file;
+raw manifest input is limited to 4 MiB. Check `truncated` and narrow the scope
+when necessary. Cached patches are limited to 4 MiB, eight entries, and two
+concurrent generations; cursors expire after 120 seconds or cache eviction.
+Each continuation revalidates the source, which can add latency.
+
+To reproduce a review-session comparison, provide representative Rust and Java
+seed files, two server binaries and a `session_payload` tokenizer executable
+using `o200k_base`:
+
+```sh
+python3 tools/benchmark_git.py --fixtures /tmp/git-fixtures --prepare \
+  --rust-seed /path/seed.rs --java-seed /path/Seed.java
+python3 tools/benchmark_git.py --fixtures /tmp/git-fixtures \
+  --baseline /path/baseline --candidate /path/candidate \
+  --tokenizer /path/session_payload --trial 1 --order baseline,candidate
+```
+
+The fixture directory must not already contain `rust` or `java`. The script
+copies fixtures into temporary checkouts, verifies identical review patches,
+and reports calls, elapsed time, bytes and tokens. It checks cursor pagination,
+manifest and hunks separately from the timed review. Repeat trials with both
+orders and interpret results for the chosen fixtures and environment.
 
 ### Check a diff
 
@@ -233,7 +281,7 @@ obtain authorization before committing or publishing.
 | --- | --- | --- |
 | `git_stage` | `paths` | Stage 1–64 literal relative paths including deletions. Directories include descendants. |
 | `git_unstage` | `paths` | Reset selected index entries to HEAD, keeping working files. |
-| `git_commit` | `message` | Sign the entire index and verify the resulting commit. Limit 8192 bytes. |
+| `git_commit` | `message`, optional `expected_snapshot` | Check the snapshot when supplied, sign the entire index and verify the resulting commit. Limit 8192 bytes. |
 | `git_verify_commit` | `commit` | Verify a full commit ID using Git's configured trust policy. |
 | `git_remote_info` | `repository` | Check the effective origin push URL and return the authenticated SSH login. |
 | `git_push` | `repository`, `login`, `branch`, `commit` | Verify the signed HEAD and expected identity, then push its SHA to the same branch without force. |
@@ -245,8 +293,7 @@ aliases in the URL and custom Git SSH commands are unsupported. Configure
 signing and verification first, including an allowed signers file for SSH
 signatures. Delivery honors Git hooks and user configuration. Trust both
 before enabling it. A failed verification can leave a local commit.
-After a timeout (60 seconds per delivery command, 15 for remote checks)
-or cancellation, inspect local and remote state before retrying.
+Optionally set `verify_remote: true` on `git_push` to verify the remote ref after pushing. After a timeout (60 seconds per delivery command, 15 for remote checks), cancellation or uncertain result, inspect local and remote state before retrying; never retry a push blindly.
 
 ## Trust boundary
 

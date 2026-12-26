@@ -1,5 +1,9 @@
 pub mod delivery;
+mod diff_cache;
+mod diff_formats;
+pub mod history;
 pub mod pre_push;
+pub mod snapshot;
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -36,9 +40,12 @@ pub struct Inspect {
     base: Option<String>,
     #[serde(default)]
     summary: bool,
+    /// Omit the checkout path, an unset base and empty shortstats.
+    #[serde(default)]
+    compact: bool,
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
     #[default]
@@ -47,12 +54,14 @@ enum Mode {
     Base,
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Format {
     #[default]
     Stat,
     Patch,
+    Manifest,
+    Hunks,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -64,14 +73,17 @@ enum Format {
 ))]
 pub struct Diff {
     directory: PathBuf,
-    #[serde(default)]
-    mode: Mode,
+    mode: Option<Mode>,
     /// Required for base mode. Omit for staged and unstaged comparisons.
     base: Option<String>,
-    #[serde(default)]
-    format: Format,
-    #[serde(default)]
-    paths: Vec<PathBuf>,
+    format: Option<Format>,
+    paths: Option<Vec<PathBuf>>,
+    /// Limit output to paths whose checkout state changed since this snapshot token.
+    since_snapshot: Option<String>,
+    /// Cache a patch for snapshot-bound pagination. Omit for legacy byte offsets.
+    paginate: Option<bool>,
+    /// Continue a cached patch using only directory, cursor and optional max_bytes.
+    cursor: Option<String>,
     max_bytes: Option<usize>,
     /// Byte offset returned as next_offset by a previous patch response; non-UTF-8 patches are rejected.
     offset_bytes: Option<usize>,
@@ -360,16 +372,34 @@ const FLAGS: &[&str] = &[
 ];
 
 fn validate_diff(d: &Diff) -> Result<usize> {
-    validate_comparison(&d.mode, d.base.as_deref())?;
-    if d.offset_bytes.is_some() && !matches!(d.format, Format::Patch) {
+    let format = d.format.unwrap_or_default();
+    if d.cursor.is_some() {
+        return diff_cache::validate_continuation(d);
+    }
+    validate_comparison(&d.mode.unwrap_or_default(), d.base.as_deref())?;
+    validate_offset(d.offset_bytes, format)?;
+    if d.paginate == Some(true) && (d.offset_bytes.is_some() || !matches!(format, Format::Patch)) {
+        return Err(ToolError::InvalidParams(
+            "paginate requires patch format without offset_bytes",
+        ));
+    }
+    output_limit(
+        d.max_bytes,
+        d.paths.as_deref().unwrap_or_default(),
+        matches!(format, Format::Patch),
+    )
+}
+
+fn validate_offset(offset: Option<usize>, format: Format) -> Result<()> {
+    if offset.is_some() && !matches!(format, Format::Patch) {
         return Err(ToolError::InvalidParams(
             "offset_bytes requires patch format",
         ));
     }
-    if d.offset_bytes.unwrap_or(0) > usize::MAX - LIMIT {
+    if offset.unwrap_or_default() > usize::MAX - LIMIT {
         return Err(ToolError::InvalidParams("offset_bytes is too large"));
     }
-    output_limit(d.max_bytes, &d.paths, matches!(d.format, Format::Patch))
+    Ok(())
 }
 
 fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf], patch: bool) -> Result<usize> {
@@ -391,15 +421,59 @@ fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf], patch: bool) -> Res
 pub async fn diff(roots: &[PathBuf], d: Diff) -> Result<Value> {
     let limit = validate_diff(&d)?;
     let repo = Repo::open(roots, &d.directory).await?;
+    if let Some(cursor) = &d.cursor {
+        return diff_cache::resume(&repo, cursor, limit).await;
+    }
+    if d.paginate == Some(true) {
+        return diff_cache::start(&repo, d, limit).await;
+    }
+    let target = comparison(&repo, d.mode.unwrap_or_default(), d.base.clone()).await?;
+    let format = d.format.unwrap_or_default();
+    let Some(paths) = diff_paths(&repo, d.paths, d.since_snapshot).await? else {
+        return Ok(diff_formats::empty(format));
+    };
+    let args = diff_args(target.as_deref(), format);
+    diff_output(&repo, &args, &paths, format, d.offset_bytes, limit).await
+}
+
+async fn diff_paths(
+    repo: &Repo,
+    paths: Option<Vec<PathBuf>>,
+    since_snapshot: Option<String>,
+) -> Result<Option<Vec<PathBuf>>> {
+    let paths = paths.unwrap_or_default();
+    let Some(token) = since_snapshot else {
+        return Ok(Some(paths));
+    };
+    let mut changed = snapshot::changed_since(repo, &token).await?;
+    if !paths.is_empty() {
+        changed.retain(|path| paths.iter().any(|scope| path.starts_with(scope)));
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    validate_paths(&changed)?;
+    Ok(Some(changed))
+}
+
+fn diff_args(target: Option<&str>, format: Format) -> Vec<&str> {
     let mut args = FLAGS.to_vec();
-    let target = comparison(&repo, d.mode, d.base).await?;
-    args.extend(target.as_deref());
-    args.push(match d.format {
-        Format::Stat => "--stat",
-        Format::Patch => "--patch",
+    args.extend(target);
+    args.extend(match format {
+        Format::Stat => &["--stat"][..],
+        Format::Patch => &["--patch"],
+        Format::Manifest => &["--raw", "--no-abbrev", "-z"],
+        Format::Hunks => &[
+            "--patch",
+            "--unified=0",
+            "--inter-hunk-context=0",
+            "--no-indent-heuristic",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+        ],
     });
     args.push("--");
-    diff_output(&repo, &args, &d.paths, d.format, d.offset_bytes, limit).await
+    args
 }
 
 async fn diff_output(
@@ -420,8 +494,16 @@ async fn diff_output(
             json!({"output":output,"bytes":bytes.len(),"truncated":truncated,"next_offset":next}),
         );
     }
-    let (bytes, truncated) = repo.run(args, paths, limit).await?;
-    Ok(json!({"output":String::from_utf8_lossy(&bytes),"bytes":bytes.len(),"truncated":truncated}))
+    match format {
+        Format::Manifest => diff_formats::manifest(repo, args, paths, limit).await,
+        Format::Hunks => diff_formats::hunks(repo, args, paths, limit).await,
+        _ => {
+            let (bytes, truncated) = repo.run(args, paths, limit).await?;
+            Ok(
+                json!({"output":String::from_utf8_lossy(&bytes),"bytes":bytes.len(),"truncated":truncated}),
+            )
+        }
+    }
 }
 
 async fn comparison(repo: &Repo, mode: Mode, base: Option<String>) -> Result<Option<String>> {
@@ -479,10 +561,37 @@ pub async fn inspect(roots: &[PathBuf], i: Inspect) -> Result<Value> {
         result["base"] = json!(repo.resolve(&base).await?)
     }
     if i.summary {
-        result["unstaged_stat"] = json!(shortstat(&repo, false).await?);
-        result["staged_stat"] = json!(shortstat(&repo, true).await?);
+        let flags = &result["status"];
+        let conflicts = flags["conflicts"] != 0;
+        let (unstaged, staged) = tokio::try_join!(
+            inspect_stat(&repo, false, conflicts || flags["unstaged"] != 0),
+            inspect_stat(&repo, true, conflicts || flags["staged"] != 0),
+        )?;
+        result["unstaged_stat"] = json!(unstaged);
+        result["staged_stat"] = json!(staged);
+    }
+    if i.compact {
+        compact_inspect(&mut result);
     }
     Ok(result)
+}
+
+fn compact_inspect(result: &mut Value) {
+    if let Some(fields) = result.as_object_mut() {
+        fields.retain(|key, value| match key.as_str() {
+            "directory" => false,
+            "base" => !value.is_null(),
+            "unstaged_stat" | "staged_stat" => value.as_str() != Some(""),
+            _ => true,
+        });
+    }
+}
+
+async fn inspect_stat(repo: &Repo, staged: bool, needed: bool) -> Result<String> {
+    if !needed {
+        return Ok(String::new());
+    }
+    shortstat(repo, staged).await
 }
 
 async fn shortstat(repo: &Repo, staged: bool) -> Result<String> {

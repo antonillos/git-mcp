@@ -19,8 +19,11 @@ tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sy
 tempfile = "3"
 toml_edit = { version = "0.25", features = ["serde"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
-gix-utils = { path = "vendor/gix-utils" }
+gix-utils = { path = "vendor/gix-utils", features = ["io-pipe"] }
 tempfile = "3"
 
 [patch.crates-io]

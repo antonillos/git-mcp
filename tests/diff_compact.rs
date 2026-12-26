@@ -1,0 +1,320 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+
+fn fixture_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap();
+    if cfg!(target_os = "macos") {
+        return std::env::join_paths(
+            std::iter::once("/usr/bin".into()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+    }
+    path
+}
+
+fn git(path: &Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(path)
+        .env_clear()
+        .env("PATH", fixture_path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+fn fixture() -> tempfile::TempDir {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    git(dir, &["init", "-b", "main"]);
+    fs::write(dir.join("with space"), "first\nbefore\nlast\n").unwrap();
+    fs::write(dir.join("other"), "other baseline\n").unwrap();
+    git(dir, &["add", "--", "with space", "other"]);
+    git(dir, &["commit", "-m", "baseline"]);
+    fixture
+}
+
+struct Client {
+    child: Child,
+    out: BufReader<std::process::ChildStdout>,
+}
+
+impl Client {
+    fn new(root: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_git-mcp"))
+            .env("PATH", fixture_path())
+            .args(["--root", root.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut client = Self { child, out };
+        client.request(
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        );
+        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        client
+    }
+
+    fn send(&mut self, message: Value) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn call(&mut self, method: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name":method,"arguments":args}))["result"].clone()
+    }
+
+    fn ok(&mut self, method: &str, args: Value) -> Value {
+        let result = self.call(method, args);
+        assert!(result["structuredContent"].is_object(), "{result}");
+        assert_ne!(result["isError"], true, "{result}");
+        result["structuredContent"].clone()
+    }
+
+    fn reject(&mut self, args: Value, message: &str) {
+        let result = self.call("repo_diff", args);
+        assert_eq!(result["isError"], true, "{result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_params");
+        assert!(
+            error["message"].as_str().unwrap().contains(message),
+            "{error}"
+        );
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn manifest_uses_full_ids_for_each_comparison() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let original = git(dir, &["rev-parse", "HEAD:with space"]);
+    fs::write(dir.join("with space"), "first\nstaged\nlast\n").unwrap();
+    git(dir, &["add", "--", "with space"]);
+    let staged = git(dir, &["rev-parse", ":with space"]);
+    fs::write(dir.join("with space"), "first\nworking\nlast\n").unwrap();
+    let worktree = git(dir, &["hash-object", "--no-filters", "--", "with space"]);
+    let mut client = Client::new(dir);
+    for (mode, base, old, new) in [
+        ("unstaged", None, &staged, &worktree),
+        ("staged", None, &original, &staged),
+        ("base", Some("main"), &original, &worktree),
+    ] {
+        let result = client.ok(
+            "repo_diff",
+            json!({"directory":dir,"mode":mode,"base":base,"format":"manifest","paths":["with space"]}),
+        );
+        assert_eq!(result["truncated"], false);
+        assert_eq!(
+            result["entries"],
+            json!([["with space", "M", "100644", "100644", old, new]])
+        );
+    }
+
+    let tiny = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"manifest","max_bytes":1}),
+    );
+    assert_eq!(tiny["truncated"], true);
+    assert_eq!(tiny["entries"], json!([]));
+}
+
+#[test]
+fn manifest_and_hunks_use_focused_literal_paths() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(dir.join("with space"), "first\nnew\nlast\n").unwrap();
+    fs::remove_file(dir.join("other")).unwrap();
+    let mut client = Client::new(dir);
+    let result = client.ok("repo_diff", json!({"directory":dir,"format":"manifest"}));
+    assert_eq!(result["entries"][0][0], "other");
+    assert_eq!(result["entries"][0][1], "D");
+    assert_eq!(result["entries"][0][3], "000000");
+    assert!(result["entries"][0][5].is_null());
+
+    let result = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"hunks","paths":["with space"]}),
+    );
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("with space"));
+    assert!(output.contains("\n@@ -2 +2 @@"));
+    assert!(output.contains("\n-before\n+new\n"));
+    assert!(!output.contains("\n first"));
+    assert!(!output.contains("\nindex "));
+    assert!(!output.contains("other"));
+    let tiny = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"hunks","max_bytes":1}),
+    );
+    assert_eq!(tiny["truncated"], true);
+    assert_eq!(tiny["output"], "");
+}
+
+#[test]
+fn incremental_diff_filters_paths_even_when_an_existing_diff_remains() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(dir.join("other"), "existing changes\n").unwrap();
+    let mut client = Client::new(dir);
+    let snapshot = client.ok("repo_snapshot", json!({"directory":dir,"token_only":true}));
+    let token = &snapshot["snapshot"];
+    for format in ["manifest", "stat", "patch", "hunks"] {
+        let result = client.ok(
+            "repo_diff",
+            json!({"directory":dir,"format":format,"since_snapshot":token}),
+        );
+        assert_eq!(result["bytes"], 0, "{result}");
+    }
+    fs::remove_file(dir.join("with space")).unwrap();
+    let result = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"manifest","since_snapshot":token}),
+    );
+    assert_eq!(result["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(result["entries"][0][0], "with space");
+    assert_eq!(result["entries"][0][1], "D");
+    let filtered = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"manifest","since_snapshot":token,"paths":["other"]}),
+    );
+    assert_eq!(filtered["entries"], json!([]));
+}
+
+fn first_page(client: &mut Client, dir: &Path) -> Value {
+    client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"patch","paginate":true,"max_bytes":37}),
+    )
+}
+
+#[test]
+fn cursor_pages_reassemble_utf8_and_reject_stale_contents() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let update = format!("{}\n", "á💡".repeat(32));
+    fs::write(dir.join("with space"), &update).unwrap();
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let mut client = Client::new(dir);
+    let full = client.ok("repo_diff", json!({"directory":dir,"format":"patch"}));
+    let first = first_page(&mut client, dir);
+    let cursor = &first["next_cursor"];
+    assert!(cursor.is_string());
+    let mut page = first.clone();
+    let mut output = String::new();
+    for _ in 0..64 {
+        let text = page["output"].as_str().unwrap();
+        assert_eq!(page["bytes"], text.len());
+        output.push_str(text);
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        page = client.ok(
+            "repo_diff",
+            json!({"directory":dir,"cursor":page["next_cursor"],"max_bytes":37}),
+        );
+    }
+    assert_eq!(output, full["output"].as_str().unwrap());
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+    client.reject(
+        json!({"directory":dir,"cursor":cursor,"paths":["other"]}),
+        "Use only directory",
+    );
+    let mut fresh_client = Client::new(dir);
+    let new = first_page(&mut fresh_client, dir);
+    assert_ne!(&new["next_cursor"], cursor);
+    fresh_client.reject(json!({"directory":dir,"cursor":cursor}), "stale");
+
+    fs::write(dir.join("with space"), update.replace('á', "ä")).unwrap();
+    client.reject(json!({"directory":dir,"cursor":cursor}), "stale");
+}
+
+#[test]
+fn cursor_rejects_another_checkout_and_a_moved_base() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let linked_fixture = tempfile::tempdir_in(dir.parent().unwrap()).unwrap();
+    let linked = linked_fixture.path().join("checkout");
+    git(
+        dir,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let mut client = Client::new(dir.parent().unwrap());
+    fs::write(dir.join("with space"), "working tree\n").unwrap();
+    let first = first_page(&mut client, dir);
+    client.reject(
+        json!({"directory":linked,"cursor":first["next_cursor"]}),
+        "stale",
+    );
+
+    git(dir, &["branch", "comparison"]);
+    git(dir, &["commit", "--allow-empty", "-m", "another"]);
+    let base_page = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"patch","mode":"base","base":"comparison","paginate":true,"max_bytes":20}),
+    );
+    git(dir, &["branch", "-f", "comparison", "HEAD"]);
+    client.reject(
+        json!({"directory":dir,"cursor":base_page["next_cursor"]}),
+        "stale",
+    );
+}
+
+#[test]
+fn inspection_summarizes_only_sides_with_changes() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let mut client = Client::new(dir);
+    let clean = client.ok("repo_inspect", json!({"directory":dir,"summary":true}));
+    assert_eq!(clean["unstaged_stat"], "");
+    assert_eq!(clean["staged_stat"], "");
+    let compact = client.ok(
+        "repo_inspect",
+        json!({"directory":dir,"summary":true,"compact":true}),
+    );
+    let compact = compact.as_object().unwrap();
+    for field in ["directory", "base", "staged_stat", "unstaged_stat"] {
+        assert!(!compact.contains_key(field));
+    }
+    assert_eq!(compact["status"], clean["status"]);
+
+    fs::write(dir.join("with space"), "staged\n").unwrap();
+    git(dir, &["add", "--", "with space"]);
+    let staged = client.ok("repo_inspect", json!({"directory":dir,"summary":true}));
+    assert_eq!(staged["unstaged_stat"], "");
+    assert!(
+        staged["staged_stat"]
+            .as_str()
+            .unwrap()
+            .contains("1 file changed")
+    );
+}

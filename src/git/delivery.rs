@@ -1,4 +1,4 @@
-use super::{Repo, Result, ToolError, validate_paths};
+use super::{Repo, Result, ToolError, snapshot, validate_paths};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +38,8 @@ pub struct Stage {
 pub struct Commit {
     directory: PathBuf,
     message: String,
+    /// Require this checkout snapshot immediately before signing.
+    expected_snapshot: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -67,6 +69,9 @@ pub struct Push {
     /// Run delivery preflight and report the planned update without invoking git push.
     #[serde(default)]
     dry_run: bool,
+    /// Read the exact branch from the push destination after a successful push.
+    #[serde(default)]
+    verify_remote: bool,
 }
 
 fn failed() -> ToolError {
@@ -262,9 +267,16 @@ pub async fn commit(roots: &Scope, input: Commit) -> Result<Value> {
         ));
     }
     let repo = checkout(roots, &input.directory).await?;
+    if let Some(expected) = &input.expected_snapshot {
+        snapshot::require(&repo, expected).await?;
+    }
     run(git(&repo).args(["commit", "--quiet", "--gpg-sign", "-m", &input.message])).await?;
-    let oid = head(&repo).await?;
-    verify(&repo, &oid).await.map_err(|_| {
+    verified_head(&repo).await
+}
+
+async fn verified_head(repo: &Repo) -> Result<Value> {
+    let oid = head(repo).await?;
+    verify(repo, &oid).await.map_err(|_| {
         ToolError::GitError(
             "Commit created but signature verification failed. Inspect HEAD before retrying."
                 .into(),
@@ -283,7 +295,7 @@ fn validate_repository(repository: &str) -> Result<()> {
     Ok(())
 }
 
-async fn destination(repo: &Repo, repository: &str) -> Result<String> {
+async fn destination(repo: &Repo, repository: &str) -> Result<(String, String)> {
     validate_repository(repository)?;
     let (success, urls) =
         capture(git(repo).args(["remote", "get-url", "--push", "--all", "origin"])).await?;
@@ -297,7 +309,7 @@ async fn destination(repo: &Repo, repository: &str) -> Result<String> {
             "Origin push URLs: 1; {shape} resolves to GitHub; excluded repository mismatch: 1"
         )));
     }
-    Ok(host.to_owned())
+    Ok((host.to_owned(), url.to_owned()))
 }
 
 async fn capture(cmd: &mut Command) -> Result<(bool, String)> {
@@ -432,10 +444,10 @@ async fn identity(repo: &Repo, host: &str) -> Result<String> {
     Ok(login.to_owned())
 }
 
-async fn preflight(repo: &Repo, repository: &str) -> Result<String> {
+async fn preflight(repo: &Repo, repository: &str) -> Result<(String, String)> {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let host = destination(repo, repository).await?;
-        identity(repo, &host).await
+        let (host, url) = destination(repo, repository).await?;
+        Ok((identity(repo, &host).await?, url))
     })
     .await
     .map_err(|_| ToolError::Timeout("Remote verification timed out"))?
@@ -443,7 +455,7 @@ async fn preflight(repo: &Repo, repository: &str) -> Result<String> {
 
 pub async fn remote_info(roots: &Scope, input: Remote) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
-    let login = preflight(&repo, &input.repository).await?;
+    let (login, _) = preflight(&repo, &input.repository).await?;
     Ok(json!({"remote":"origin","repository":input.repository,"login":login}))
 }
 
@@ -458,16 +470,64 @@ async fn verify_target(repo: &Repo, input: &Push) -> Result<()> {
 pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
     verify_target(&repo, &input).await?;
-    if preflight(&repo, &input.repository).await? != input.login {
+    let url = push_destination(&repo, &input).await?;
+    let plan = json!({"branch":input.branch,"expected_remote_oid":null,"action":"push"});
+    let mut result = json!({"commit":input.commit,"branch":input.branch,"remote":"origin","dry_run":input.dry_run,"preflight":plan});
+    if input.dry_run {
+        return Ok(result);
+    }
+    send_and_confirm(&repo, &input, &url, &mut result).await?;
+    Ok(result)
+}
+
+async fn push_destination(repo: &Repo, input: &Push) -> Result<String> {
+    let (login, url) = preflight(repo, &input.repository).await?;
+    if login != input.login {
         return Err(ToolError::InvalidParams("Unexpected SSH identity"));
     }
-    let plan = json!({"branch":input.branch,"expected_remote_oid":null,"action":"push"});
-    if !input.dry_run {
-        push_ref(&repo, &input).await?;
+    Ok(url)
+}
+
+async fn send_and_confirm(repo: &Repo, input: &Push, url: &str, result: &mut Value) -> Result<()> {
+    push_ref(repo, input).await?;
+    if input.verify_remote {
+        confirm_push(repo, input, url).await?;
+        result["remote_verified"] = json!(true);
     }
-    Ok(
-        json!({"commit":input.commit,"branch":input.branch,"remote":"origin","dry_run":input.dry_run,"preflight":plan}),
-    )
+    Ok(())
+}
+
+async fn confirm_push(repo: &Repo, input: &Push, url: &str) -> Result<()> {
+    let verified =
+        tokio::time::timeout(Duration::from_secs(15), remote_matches(repo, input, url)).await;
+    if matches!(verified, Ok(Ok(true))) {
+        return Ok(());
+    }
+    Err(ToolError::GitError(
+        "Push completed, but the exact remote branch could not be confirmed. Inspect remote state before retrying."
+            .into(),
+    ))
+}
+
+async fn remote_matches(repo: &Repo, input: &Push, url: &str) -> Result<bool> {
+    let mut cmd = git(repo);
+    cmd.env("GIT_SSH_COMMAND", SSH)
+        .env("GIT_SSH_VARIANT", "ssh")
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.ssh.allow=always",
+        ]);
+    let (success, expanded) =
+        capture(git(repo).args(["ls-remote", "--get-url", "--", url])).await?;
+    if !success || expanded.strip_suffix('\n') != Some(url) {
+        return Ok(false);
+    }
+    let reference = format!("refs/heads/{}", input.branch);
+    let (success, output) =
+        capture(cmd.args(["ls-remote", "--exit-code", "--refs", "--", url, &reference])).await?;
+    Ok(success && output == format!("{}\t{reference}\n", input.commit))
 }
 
 async fn push_ref(repo: &Repo, input: &Push) -> Result<()> {

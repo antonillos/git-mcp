@@ -1,5 +1,5 @@
 use crate::git::{self, Diff, Inspect};
-use crate::git::{delivery, pre_push};
+use crate::git::{delivery, history, pre_push, snapshot};
 use clap::Parser;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::{
@@ -69,6 +69,144 @@ fn failure(error: git::ToolError) -> CallToolResult {
 
 #[tool_router]
 impl Server {
+    #[tool(
+        description = "Capture a deterministic fingerprint of HEAD, the index and working files.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_snapshot(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<snapshot::Request>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        snapshot::snapshot(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Check a checkout against an earlier snapshot token.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_validate_snapshot(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<snapshot::Validate>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        snapshot::validate(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "List bounded commit history.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_log(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<history::Log>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        history::log(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Show a commit or its bounded tracked-file changes.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_show(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<history::Show>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        history::show(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Attribute bounded lines of a tracked file to commits.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_blame(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<history::Blame>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        history::blame(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "List worktrees covered by the configured roots.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_worktrees(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<history::Worktrees>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        history::worktrees(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
     #[tool(
         description = "Check signatures and compute a SHA-256 tree fingerprint for the current branch before pushing to origin. Uses the local tracking ref or an explicit base for a new branch.",
         annotations(
