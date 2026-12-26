@@ -34,6 +34,7 @@ jobs:
           path: cargo-mcp
       - run: mv cargo-mcp ../cargo-mcp
       - run: cargo install --locked --path ../cargo-mcp cargo-mcp
+      - run: rustup default 1.95.0
       - run: rustup component add llvm-tools-preview rustfmt clippy
       - run: cargo install cargo-llvm-cov --locked
       - run: cargo install cargo-crap --version 0.11.0 --locked
