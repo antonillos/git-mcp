@@ -35,6 +35,7 @@ jobs:
       - run: cargo install --locked --path cargo-mcp cargo-mcp
       - run: rustup component add llvm-tools-preview rustfmt clippy
       - run: cargo install cargo-llvm-cov --locked
+      - run: cargo install cargo-crap --locked
       - name: Verify formatting, Clippy, tests and the CRAP gate
         run: |
           cargo-mcp verify --directory "${{ github.workspace }}" --locked --all-targets --deny-warnings --crap
