@@ -210,6 +210,45 @@ fn incremental_diff_filters_paths_even_when_an_existing_diff_remains() {
     assert_eq!(filtered["entries"], json!([]));
 }
 
+#[test]
+fn scoped_snapshot_cannot_filter_a_full_incremental_diff() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let mut client = Client::new(dir);
+    let scoped = client.ok(
+        "repo_snapshot",
+        json!({"directory":dir,"scope":"all","paths":["with space"],"token_only":true}),
+    );
+    let reply = client.call(
+        "repo_diff",
+        json!({"directory":dir,"format":"manifest","since_snapshot":scoped["snapshot"]}),
+    );
+    assert_eq!(reply["isError"], true, "{reply}");
+    let error = &reply["structuredContent"]["error"];
+    assert!(
+        error["message"].as_str().unwrap().contains("snapshot"),
+        "{error}"
+    );
+}
+
+#[test]
+fn cursor_rejects_changes_outside_the_displayed_diff() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(dir.join("with space"), "changed\n").unwrap();
+    let mut client = Client::new(dir);
+    let page = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"patch","paths":["with space"],"paginate":true,"max_bytes":20}),
+    );
+    assert!(page["next_cursor"].is_string());
+    fs::write(dir.join("untracked"), "outside the displayed diff").unwrap();
+    client.reject(
+        json!({"directory":dir,"cursor":page["next_cursor"]}),
+        "stale",
+    );
+}
+
 fn first_page(client: &mut Client, dir: &Path) -> Value {
     client.ok(
         "repo_diff",
@@ -285,6 +324,33 @@ fn cursor_rejects_another_checkout_and_a_moved_base() {
     git(dir, &["branch", "-f", "comparison", "HEAD"]);
     client.reject(
         json!({"directory":dir,"cursor":base_page["next_cursor"]}),
+        "stale",
+    );
+}
+
+#[test]
+fn cursor_rejects_replaced_base_with_unchanged_head() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let base = git(dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("with space"), "replacement base\n").unwrap();
+    git(dir, &["add", "--", "with space"]);
+    git(dir, &["commit", "-m", "replacement"]);
+    let replacement = git(dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("with space"), "current head\n").unwrap();
+    git(dir, &["add", "--", "with space"]);
+    git(dir, &["commit", "-m", "head"]);
+    let head = git(dir, &["rev-parse", "HEAD"]);
+    let mut client = Client::new(dir);
+    let page = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"patch","mode":"base","base":base,"paginate":true,"max_bytes":20}),
+    );
+    assert!(page["next_cursor"].is_string());
+    git(dir, &["replace", &base, &replacement]);
+    assert_eq!(git(dir, &["rev-parse", "HEAD"]), head);
+    client.reject(
+        json!({"directory":dir,"cursor":page["next_cursor"]}),
         "stale",
     );
 }

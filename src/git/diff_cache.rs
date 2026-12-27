@@ -44,12 +44,12 @@ struct Source {
 impl Source {
     async fn read(repo: &Repo, mode: Mode, base: Option<String>) -> Result<Self> {
         let (state, config, target) = tokio::try_join!(
-            snapshot::capture(repo),
+            snapshot::cursor_token(repo),
             read_config(repo),
             comparison(repo, mode, base),
         )?;
         Ok(Self {
-            token: state.token,
+            token: state,
             config,
             target,
         })

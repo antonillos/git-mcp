@@ -138,13 +138,13 @@ a 15 second timeout. Multiple commands do not form an atomic snapshot.
 
 ### Snapshots, manifests and history
 
-`repo_snapshot` captures checkout state; `token_only: true` omits status inventory. Validate the token with `repo_validate_snapshot` after review and before staging. Tokens can be validated across server processes. Advisory `changed_paths` depend on the same-process cache and may be absent or truncated. `since_snapshot` filters the current diff to paths changed since the earlier cached snapshot and intersects any requested path scope. It does not generate reverse deltas or review unchanged paths.
+`repo_snapshot` captures checkout state; `token_only: true` omits status inventory. Optionally select `scope: "all"` (the default) or `scope: "staged"`, and `paths` containing 1–64 normalized literal relative file or directory paths. Directory paths include descendants. Omit `paths` for the whole checkout. Pass the same scope and paths to `repo_validate_snapshot` after review and before staging. Tokens can be validated across server processes. Advisory `changed_paths` depend on the same-process cache and may be absent or truncated. `since_snapshot` filters the current diff to paths changed since the earlier cached snapshot and intersects any requested path scope. It does not generate reverse deltas or review unchanged paths.
 
-`repo_diff` manifest returns `columns` and `entries` rows `[path,status,old_mode,new_mode,old_oid,new_oid]`; missing OIDs are null. Worktree OIDs hash raw bytes and may differ from staged Git blobs after filters. Narrow paths if truncated. `hunks` retains changed lines and headers for triage only; review the complete patch and relevant files. For cached patch pagination set `paginate: true`, then pass `next_cursor` as `cursor` with only `directory` and optional `max_bytes`. Cursors expire and reject changed source or scope. On older servers use `next_offset` as `offset_bytes` while the diff remains unchanged.
+`repo_diff` manifest returns `columns` and `entries` rows `[path,status,old_mode,new_mode,old_oid,new_oid]`; missing OIDs are null. Worktree OIDs hash raw bytes and may differ from staged Git blobs after filters. Narrow paths if truncated. `hunks` retains changed lines and headers for triage only; review the complete patch and relevant files. For cached patch pagination set `paginate: true`, then pass `next_cursor` as `cursor` with only `directory` and optional `max_bytes`. Cursors expire and reject changed source, replacement refs or scope. On older servers use `next_offset` as `offset_bytes` while the diff remains unchanged.
 
 `repo_log` returns up to 100 commits. `repo_show` reads a bounded commit patch or UTF-8 file; file content is limited to 4 MiB. `repo_show` and `repo_blame` support ranges of at most 1000 lines. `repo_worktrees` lists worktrees. Check truncation; paginate commit patches with `next_offset` as `offset_bytes`.
 
-A snapshot is evidence, not authorization. Any staged, unstaged or untracked change invalidates affected review evidence. Stage only approved scope, compare the complete staged manifest to reviewed evidence, accounting for filters, and capture a NEW staged snapshot for `git_commit` `expected_snapshot`. Older servers require equivalent complete review and state checks.
+A snapshot is evidence, not authorization. Scoped tokens are for review only: never use them for `since_snapshot` or `git_commit` `expected_snapshot`. Any staged, unstaged or untracked change invalidates affected review evidence. Validate a fresh full snapshot before staging; stage only approved scope, compare the complete staged manifest to reviewed evidence, accounting for filters, and capture a new full snapshot for `git_commit` `expected_snapshot`. Older servers require equivalent complete review and state checks.
 
 ### Operational limits and benchmarking
 
@@ -164,7 +164,7 @@ intersection with the requested path scope. Manifest worktree blob hashing is li
 raw manifest input is limited to 4 MiB. Check `truncated` and narrow the scope
 when necessary. Cached patches are limited to 4 MiB, eight entries, and two
 concurrent generations; cursors expire after 120 seconds or cache eviction.
-Each continuation revalidates the source, which can add latency.
+Each continuation revalidates the full checkout source, Git configuration and comparison target, even for a scoped patch, which can add latency. The same-process immutable HEAD tree cache holds eight entries and is bypassed when replacement refs exist. Mutable working files are read and hashed again; file metadata alone is not used as a content cache.
 
 To reproduce a review-session comparison, provide representative Rust and Java
 seed files, two server binaries and a `session_payload` tokenizer executable
@@ -182,7 +182,7 @@ The fixture directory must not already contain `rust` or `java`. The script
 copies fixtures into temporary checkouts, verifies identical review patches,
 and reports calls, elapsed time, bytes and tokens. It checks cursor pagination,
 manifest and hunks separately from the timed review. Repeat trials with both
-orders and interpret results for the chosen fixtures and environment.
+orders and interpret results for the chosen fixtures and environment. Add `--performance` to compare full, staged and path-scoped snapshot capture and validation and paginated patches over two rounds. It checks equal-size mutations with restored timestamps; the fixtures must be local checkouts without symlinks. `--fixture rust` or `--fixture java` selects fixtures (repeat for both), and `--temp-parent` selects the temporary directory parent.
 
 ### Check a diff
 

@@ -2,11 +2,7 @@ use super::{Repo, Result, ToolError, output_limit, validate_paths};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -51,47 +47,6 @@ pub struct Worktrees {
     max_bytes: Option<usize>,
     #[serde(default)]
     summary: bool,
-}
-
-type Cache = VecDeque<(String, Vec<u8>)>;
-static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-
-fn cache_get(key: &str) -> Option<Vec<u8>> {
-    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-    let index = cache.iter().position(|(k, _)| k == key)?;
-    let entry = cache.remove(index)?;
-    let result = entry.1.clone();
-    cache.push_back(entry);
-    Some(result)
-}
-
-fn cache_put(key: String, value: Vec<u8>) {
-    if let Ok(mut cache) = CACHE.get_or_init(Default::default).lock() {
-        if let Some(index) = cache.iter().position(|(k, _)| k == &key) {
-            cache.remove(index);
-        }
-        if cache.len() >= 32 {
-            cache.pop_front();
-        }
-        cache.push_back((key, value));
-    }
-}
-
-async fn immutable(
-    repo: &Repo,
-    args: &[&str],
-    paths: &[PathBuf],
-    limit: usize,
-) -> Result<(Vec<u8>, bool)> {
-    let key = format!("{:?}:{:?}:{:?}:{limit}", repo.0, args, paths);
-    if let Some(bytes) = cache_get(&key) {
-        return Ok((bytes, false));
-    }
-    let (bytes, truncated) = repo.run(args, paths, limit).await?;
-    if !truncated && bytes.len() <= 65536 {
-        cache_put(key, bytes.clone());
-    }
-    Ok((bytes, truncated))
 }
 
 fn path_list(path: Option<PathBuf>) -> Result<Vec<PathBuf>> {
@@ -141,7 +96,7 @@ pub async fn log(roots: &[PathBuf], input: Log) -> Result<Value> {
         &oid,
         "--",
     ];
-    let (bytes, truncated) = immutable(&repo, &args, &paths, max).await?;
+    let (bytes, truncated) = repo.run(&args, &paths, max).await?;
     response(bytes, truncated)
 }
 
@@ -205,7 +160,9 @@ async fn blob(repo: &Repo, oid: &str, path: &Path) -> Result<Vec<u8>> {
         .to_str()
         .ok_or(ToolError::InvalidParams("Expected UTF-8 path"))?;
     let spec = format!("{oid}:{path}");
-    let (bytes, truncated) = immutable(repo, &["cat-file", "blob", &spec], &[], 4_194_304).await?;
+    let (bytes, truncated) = repo
+        .run(&["cat-file", "blob", &spec], &[], 4_194_304)
+        .await?;
     if truncated {
         return Err(ToolError::InvalidParams("File exceeds 4 MiB"));
     }
@@ -249,7 +206,7 @@ async fn blame_output(
         return response(Vec::new(), false);
     };
     let args = ["blame", "--date=short", "-L", &lines, oid, "--"];
-    let (bytes, truncated) = immutable(repo, &args, paths, max).await?;
+    let (bytes, truncated) = repo.run(&args, paths, max).await?;
     response(bytes, truncated)
 }
 

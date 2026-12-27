@@ -1,4 +1,5 @@
 use super::{Repo, Result, ToolError};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +23,8 @@ pub struct Request {
     directory: PathBuf,
     /// Omit the status inventory when only the snapshot token is needed.
     token_only: Option<bool>,
+    scope: Option<Scope>,
+    paths: Option<Vec<PathBuf>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -29,6 +32,65 @@ pub struct Request {
 pub struct Validate {
     directory: PathBuf,
     snapshot: String,
+    scope: Option<Scope>,
+    paths: Option<Vec<PathBuf>>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    All,
+    Staged,
+}
+
+struct Selection {
+    scope: Scope,
+    paths: Vec<PathBuf>,
+}
+
+impl Selection {
+    fn new(scope: Option<Scope>, paths: Option<Vec<PathBuf>>) -> Result<Self> {
+        if paths.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ToolError::InvalidParams("Snapshot paths must not be empty"));
+        }
+        let mut paths = paths.unwrap_or_default();
+        if paths.len() > 64 || paths.iter().any(|path| !valid_selection_path(path)) {
+            return Err(ToolError::InvalidParams("Invalid snapshot paths"));
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(Self {
+            scope: scope.unwrap_or(Scope::All),
+            paths,
+        })
+    }
+
+    fn full(&self) -> bool {
+        self.scope == Scope::All && self.paths.is_empty()
+    }
+
+    fn includes(&self, path: &str) -> bool {
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|selected| Path::new(path).starts_with(selected))
+    }
+}
+
+fn valid_selection_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    !text.is_empty()
+        && text.len() <= 4096
+        && !text.ends_with('/')
+        && !text.split('/').any(|part| {
+            part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git")
+        })
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }
 
 pub(super) struct State {
@@ -38,6 +100,14 @@ pub(super) struct State {
 }
 
 static CACHE: Mutex<VecDeque<State>> = Mutex::new(VecDeque::new());
+struct TreeEntry {
+    root: PathBuf,
+    head: Vec<u8>,
+    paths: Vec<PathBuf>,
+    tree: Vec<u8>,
+}
+
+static TREE_CACHE: Mutex<VecDeque<TreeEntry>> = Mutex::new(VecDeque::new());
 
 fn unavailable() -> ToolError {
     ToolError::InternalError("Could not capture complete checkout snapshot")
@@ -64,11 +134,12 @@ fn check_token(token: &str) -> Result<()> {
 
 pub async fn snapshot(roots: &[PathBuf], input: Request) -> Result<Value> {
     let repo = Repo::open(roots, &input.directory).await?;
-    let state = capture(&repo).await?;
+    let selection = Selection::new(input.scope, input.paths)?;
+    let state = capture_selection(&repo, &selection, true).await?;
     let mut reply = if input.token_only == Some(true) {
         json!({})
     } else {
-        inventory(&repo).await?
+        inventory(&repo, &selection).await?
     };
     reply["snapshot"] = json!(state.token);
     remember(state)?;
@@ -87,8 +158,9 @@ fn remember(state: State) -> Result<()> {
 
 pub async fn validate(roots: &[PathBuf], input: Validate) -> Result<Value> {
     let repo = Repo::open(roots, &input.directory).await?;
-    check_token(&input.snapshot)?;
-    let current = capture(&repo).await?;
+    let selection = Selection::new(input.scope, input.paths)?;
+    check_selection_token(&input.snapshot, &selection)?;
+    let current = capture_selection(&repo, &selection, true).await?;
     let valid = current.token == input.snapshot;
     let mut reply = json!({"valid":valid});
     if !valid && let Some(changes) = cached_changes(&repo, &input.snapshot, &current)? {
@@ -148,9 +220,28 @@ fn changes(previous: &State, current: &State) -> Vec<PathBuf> {
     paths
 }
 
-async fn inventory(repo: &Repo) -> Result<Value> {
-    let raw = repo
-        .read(&[
+async fn inventory(repo: &Repo, selection: &Selection) -> Result<Value> {
+    if selection.scope == Scope::Staged {
+        let bytes = scoped_bytes(
+            repo,
+            &[
+                "diff",
+                "--cached",
+                "--name-status",
+                "--no-renames",
+                "--no-ext-diff",
+                "-z",
+                "--",
+            ],
+            &selection.paths,
+        )
+        .await?;
+        let raw = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+        return staged_inventory(raw);
+    }
+    let bytes = scoped_bytes(
+        repo,
+        &[
             "status",
             "--porcelain=v2",
             "--branch",
@@ -159,13 +250,37 @@ async fn inventory(repo: &Repo) -> Result<Value> {
             "--ignore-submodules=all",
             "-uall",
             "-z",
-        ])
-        .await?;
-    let mut result = super::status(&raw);
-    let (paths, truncated) = bounded_paths(raw.split_terminator('\0').filter_map(status_path));
+            "--",
+        ],
+        &selection.paths,
+    )
+    .await?;
+    let raw = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+    let mut result = super::status(raw);
+    let (paths, truncated) = bounded_paths(
+        raw.split_terminator('\0')
+            .filter_map(status_path)
+            .filter(|path| selection.includes(path)),
+    );
     result["changed_paths"] = paths;
     result["truncated"] = json!(truncated);
     Ok(result)
+}
+
+fn staged_inventory(raw: &str) -> Result<Value> {
+    let mut records = raw.split_terminator('\0');
+    let mut paths = Vec::new();
+    let mut conflicts = 0;
+    while let Some(status) = records.next() {
+        let path = records.next().ok_or_else(unavailable)?;
+        conflicts += usize::from(status == "U");
+        paths.push(path);
+    }
+    let count = paths.len();
+    let (paths, truncated) = bounded_paths(paths.into_iter());
+    Ok(
+        json!({"status":{"changed":count,"staged":count - conflicts,"unstaged":0,"untracked":0,"conflicts":conflicts},"changed_paths":paths,"truncated":truncated}),
+    )
 }
 
 fn status_path(record: &str) -> Option<&str> {
@@ -199,6 +314,7 @@ struct Metadata {
     index: Vec<u8>,
     cached: Vec<u8>,
     untracked: Vec<u8>,
+    replacements: Vec<u8>,
 }
 
 async fn optional_metadata(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
@@ -229,7 +345,7 @@ async fn metadata_bytes(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 async fn metadata(repo: &Repo) -> Result<Metadata> {
-    let (branch, head, index, cached, untracked) = tokio::try_join!(
+    let (branch, head, index, cached, untracked, replacements) = tokio::try_join!(
         optional_metadata(repo, &["symbolic-ref", "-q", "HEAD"]),
         optional_metadata(repo, &["rev-parse", "--verify", "-q", "HEAD"]),
         metadata_bytes(repo, &["ls-files", "-v", "--stage", "-z"]),
@@ -249,8 +365,9 @@ async fn metadata(repo: &Repo) -> Result<Metadata> {
             ]
         ),
         metadata_bytes(repo, &["ls-files", "--others", "--exclude-standard", "-z"]),
+        replacement_refs(repo),
     )?;
-    let tree = head_tree(repo, &head, &branch).await?;
+    let tree = cached_head_tree(repo, &head, &branch, &replacements, &[]).await?;
     Ok(Metadata {
         head,
         branch,
@@ -258,23 +375,96 @@ async fn metadata(repo: &Repo) -> Result<Metadata> {
         index,
         cached,
         untracked,
+        replacements,
     })
 }
 
-async fn head_tree(repo: &Repo, head: &[u8], branch: &[u8]) -> Result<Vec<u8>> {
+async fn replacement_refs(repo: &Repo) -> Result<Vec<u8>> {
+    metadata_bytes(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/replace/",
+        ],
+    )
+    .await
+}
+
+async fn cached_head_tree(
+    repo: &Repo,
+    head: &[u8],
+    branch: &[u8],
+    replacements: &[u8],
+    paths: &[PathBuf],
+) -> Result<Vec<u8>> {
     if head.is_empty() {
-        let branch = git_line(branch)?;
-        if !branch.starts_with("refs/heads/") {
-            return Err(unavailable());
-        }
-        let matches = metadata_bytes(repo, &["for-each-ref", "--count=1", branch]).await?;
-        return if matches.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(unavailable())
-        };
+        return unborn_head_tree(repo, branch).await;
     }
-    metadata_bytes(repo, &["ls-tree", "-r", "-z", git_line(head)?]).await
+    if !replacements.is_empty() {
+        return read_head_tree(repo, head, paths, false).await;
+    }
+    if let Some(tree) = cached_tree(&repo.0, head, paths)? {
+        return Ok(tree);
+    }
+    let tree = read_head_tree(repo, head, paths, true).await?;
+    remember_tree(repo, head, paths, &tree)?;
+    Ok(tree)
+}
+
+async fn read_head_tree(
+    repo: &Repo,
+    head: &[u8],
+    paths: &[PathBuf],
+    immutable: bool,
+) -> Result<Vec<u8>> {
+    let mut args = Vec::new();
+    if immutable {
+        args.push("--no-replace-objects");
+    }
+    args.extend(["ls-tree", "-r", "-z", git_line(head)?, "--"]);
+    scoped_bytes(repo, &args, paths).await
+}
+
+fn remember_tree(repo: &Repo, head: &[u8], paths: &[PathBuf], tree: &[u8]) -> Result<()> {
+    let mut cache = TREE_CACHE.lock().map_err(|_| unavailable())?;
+    if cache.len() >= CACHE_LIMIT {
+        cache.pop_front();
+    }
+    cache.push_back(TreeEntry {
+        root: repo.0.clone(),
+        head: head.to_vec(),
+        paths: paths.to_vec(),
+        tree: tree.to_vec(),
+    });
+    Ok(())
+}
+
+fn cached_tree(root: &Path, head: &[u8], paths: &[PathBuf]) -> Result<Option<Vec<u8>>> {
+    let mut cache = TREE_CACHE.lock().map_err(|_| unavailable())?;
+    let Some(index) = cache
+        .iter()
+        .position(|entry| entry.root == root && entry.head == head && entry.paths == paths)
+    else {
+        return Ok(None);
+    };
+    let entry = cache.remove(index).ok_or_else(unavailable)?;
+    let tree = entry.tree.clone();
+    cache.push_back(entry);
+    Ok(Some(tree))
+}
+
+async fn unborn_head_tree(repo: &Repo, branch: &[u8]) -> Result<Vec<u8>> {
+    let branch = git_line(branch)?;
+    if !branch.starts_with("refs/heads/") {
+        return Err(unavailable());
+    }
+    let matches = metadata_bytes(repo, &["for-each-ref", "--count=1", branch]).await?;
+    if matches.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(unavailable())
+    }
 }
 
 fn git_line(bytes: &[u8]) -> Result<&str> {
@@ -283,15 +473,50 @@ fn git_line(bytes: &[u8]) -> Result<&str> {
 }
 
 pub(super) async fn capture(repo: &Repo) -> Result<State> {
-    let first = metadata(repo).await?;
+    capture_selection(
+        repo,
+        &Selection {
+            scope: Scope::All,
+            paths: Vec::new(),
+        },
+        true,
+    )
+    .await
+}
+
+fn check_selection_token(token: &str, selection: &Selection) -> Result<()> {
+    if selection.full() {
+        return check_token(token);
+    }
+    let Some(encoded) = token.strip_prefix("v2:") else {
+        return Err(ToolError::InvalidParams("Invalid snapshot token"));
+    };
+    if encoded.len() != 43 {
+        return Err(ToolError::InvalidParams("Invalid snapshot token"));
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| ToolError::InvalidParams("Invalid snapshot token"))?;
+    if decoded.len() != 32 || URL_SAFE_NO_PAD.encode(&decoded) != encoded {
+        return Err(ToolError::InvalidParams("Invalid snapshot token"));
+    }
+    Ok(())
+}
+
+async fn capture_selection(repo: &Repo, selection: &Selection, manifest: bool) -> Result<State> {
+    let first = selection_metadata(repo, selection).await?;
     let root = repo.0.clone();
-    let (state, first) = tokio::task::spawn_blocking(move || {
-        let state = build(&root, &first)?;
-        Ok::<_, ToolError>((state, first))
+    let selection = Selection {
+        scope: selection.scope,
+        paths: selection.paths.clone(),
+    };
+    let (state, first, selection) = tokio::task::spawn_blocking(move || {
+        let state = build_selection(&root, &first, &selection, manifest)?;
+        Ok::<_, ToolError>((state, first, selection))
     })
     .await
     .map_err(|_| unavailable())??;
-    if first != metadata(repo).await? {
+    if first != selection_metadata(repo, &selection).await? {
         return Err(ToolError::InvalidParams(
             "Checkout changed while capturing snapshot",
         ));
@@ -299,23 +524,135 @@ pub(super) async fn capture(repo: &Repo) -> Result<State> {
     Ok(state)
 }
 
-#[derive(Default)]
+async fn scoped_bytes(repo: &Repo, args: &[&str], paths: &[PathBuf]) -> Result<Vec<u8>> {
+    let (bytes, truncated) = repo.run(args, paths, METADATA_LIMIT).await?;
+    if truncated {
+        return Err(unavailable());
+    }
+    Ok(bytes)
+}
+
+async fn selection_metadata(repo: &Repo, selection: &Selection) -> Result<Metadata> {
+    if selection.full() {
+        return metadata(repo).await;
+    }
+    let paths = &selection.paths;
+    let index_paths = paths.as_slice();
+    let (branch, head, index, cached, untracked, replacements) = tokio::try_join!(
+        optional_metadata(repo, &["symbolic-ref", "-q", "HEAD"]),
+        optional_metadata(repo, &["rev-parse", "--verify", "-q", "HEAD"]),
+        scoped_bytes(
+            repo,
+            &["ls-files", "-v", "--stage", "-z", "--"],
+            index_paths
+        ),
+        scoped_bytes(
+            repo,
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-ext-diff",
+                "--ignore-submodules=none",
+                "--ita-invisible-in-index",
+                "-z",
+                "--"
+            ],
+            index_paths
+        ),
+        scoped_untracked(repo, selection),
+        replacement_refs(repo),
+    )?;
+    let tree = cached_head_tree(repo, &head, &branch, &replacements, paths).await?;
+    Ok(Metadata {
+        head,
+        branch,
+        tree,
+        index,
+        cached,
+        untracked,
+        replacements,
+    })
+}
+
+async fn scoped_untracked(repo: &Repo, selection: &Selection) -> Result<Vec<u8>> {
+    if selection.scope == Scope::Staged {
+        return Ok(Vec::new());
+    }
+    scoped_bytes(
+        repo,
+        &["ls-files", "--others", "--exclude-standard", "-z", "--"],
+        &selection.paths,
+    )
+    .await
+}
+
+pub(super) async fn cursor_token(repo: &Repo) -> Result<String> {
+    let selection = Selection::new(None, None)?;
+    Ok(capture_selection(repo, &selection, false).await?.token)
+}
+
+#[derive(Clone, Default)]
 struct Entry {
     hash: Sha256,
     worktree: bool,
 }
 
-fn entries(data: &Metadata) -> Result<BTreeMap<&str, Entry>> {
+struct HeadHashes {
+    tree: Vec<u8>,
+    entries: BTreeMap<String, Entry>,
+}
+
+static HEAD_HASH_CACHE: Mutex<VecDeque<HeadHashes>> = Mutex::new(VecDeque::new());
+
+fn head_entries(data: &Metadata) -> Result<BTreeMap<String, Entry>> {
+    let cacheable = !data.head.is_empty() && data.replacements.is_empty();
+    if cacheable && let Some(entries) = cached_head_entries(&data.tree)? {
+        return Ok(entries);
+    }
     let mut entries = BTreeMap::new();
     add_records(&mut entries, &data.tree, b"head", false)?;
+    if cacheable {
+        remember_head_entries(&data.tree, &entries)?;
+    }
+    Ok(entries)
+}
+
+fn cached_head_entries(tree: &[u8]) -> Result<Option<BTreeMap<String, Entry>>> {
+    let mut cache = HEAD_HASH_CACHE.lock().map_err(|_| unavailable())?;
+    let Some(index) = cache.iter().position(|entry| entry.tree == tree) else {
+        return Ok(None);
+    };
+    let entry = cache.remove(index).ok_or_else(unavailable)?;
+    let hashes = entry.entries.clone();
+    cache.push_back(entry);
+    Ok(Some(hashes))
+}
+
+fn remember_head_entries(tree: &[u8], entries: &BTreeMap<String, Entry>) -> Result<()> {
+    let mut cache = HEAD_HASH_CACHE.lock().map_err(|_| unavailable())?;
+    if cache.len() >= CACHE_LIMIT {
+        cache.pop_front();
+    }
+    cache.push_back(HeadHashes {
+        tree: tree.to_vec(),
+        entries: entries.clone(),
+    });
+    Ok(())
+}
+
+fn entries(data: &Metadata) -> Result<BTreeMap<String, Entry>> {
+    let mut entries = head_entries(data)?;
     add_records(&mut entries, &data.index, b"index", true)?;
     add_records(&mut entries, &data.untracked, b"untracked", true)?;
     Ok(entries)
 }
 
-fn add_records<'a>(
-    entries: &mut BTreeMap<&'a str, Entry>,
-    bytes: &'a [u8],
+fn add_records(
+    entries: &mut BTreeMap<String, Entry>,
+    bytes: &[u8],
     layer: &[u8],
     worktree: bool,
 ) -> Result<()> {
@@ -328,7 +665,7 @@ fn add_records<'a>(
             record.split_once('\t').ok_or_else(unavailable)?
         };
         check_path(path)?;
-        let entry = entries.entry(path).or_default();
+        let entry = entries.entry(path.to_owned()).or_default();
         framed(&mut entry.hash, layer);
         framed(&mut entry.hash, descriptor.as_bytes());
         entry.worktree |= worktree;
@@ -349,33 +686,106 @@ fn check_path(path: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn build(root: &Path, data: &Metadata) -> Result<State> {
+fn build_selection(
+    root: &Path,
+    data: &Metadata,
+    selection: &Selection,
+    manifest: bool,
+) -> Result<State> {
     let root_fd = worktree::open_root(root)?;
+    let mut hash = build_selection_hash(root, data, selection, manifest);
+    let mut remaining = CONTENT_LIMIT;
+    let mut paths = BTreeMap::new();
+    for (path, mut entry) in entries(data)? {
+        if !selection.includes(&path) {
+            continue;
+        }
+        let digest = selection_entry_hash(&root_fd, &path, &mut entry, selection, &mut remaining)?;
+        framed(&mut hash, path.as_bytes());
+        framed(&mut hash, &digest);
+        if manifest {
+            paths.insert(path, hex(&digest));
+        }
+    }
+    Ok(State {
+        root: root.to_owned(),
+        token: selection_token(selection, &hash.finalize()),
+        paths,
+    })
+}
+
+#[cfg(unix)]
+fn build_selection_hash(
+    root: &Path,
+    data: &Metadata,
+    selection: &Selection,
+    manifest: bool,
+) -> Sha256 {
+    let mut hash = selection_hash(root, data, selection);
+    if !manifest {
+        framed(&mut hash, &data.replacements);
+    }
+    hash
+}
+
+#[cfg(unix)]
+fn selection_entry_hash(
+    root_fd: impl std::os::fd::AsFd,
+    path: &str,
+    entry: &mut Entry,
+    selection: &Selection,
+    remaining: &mut u64,
+) -> Result<[u8; 32]> {
+    if entry.worktree && selection.scope == Scope::All {
+        framed(
+            &mut entry.hash,
+            &worktree::read(root_fd, Path::new(path), remaining)?,
+        );
+    }
+    Ok(entry.hash.clone().finalize().into())
+}
+
+#[cfg(unix)]
+fn selection_token(selection: &Selection, digest: &[u8]) -> String {
+    if selection.full() {
+        format!("v1:{}", hex(digest))
+    } else {
+        format!("v2:{}", URL_SAFE_NO_PAD.encode(digest))
+    }
+}
+
+#[cfg(unix)]
+fn selection_hash(root: &Path, data: &Metadata, selection: &Selection) -> Sha256 {
     let mut hash = Sha256::new();
-    framed(&mut hash, b"git-mcp snapshot v1");
+    framed(
+        &mut hash,
+        if selection.full() {
+            b"git-mcp snapshot v1"
+        } else {
+            b"git-mcp snapshot v2"
+        },
+    );
+    if !selection.full() {
+        framed(
+            &mut hash,
+            if selection.scope == Scope::Staged {
+                b"staged"
+            } else {
+                b"all"
+            },
+        );
+        for path in &selection.paths {
+            framed(&mut hash, path.as_os_str().as_encoded_bytes());
+        }
+    }
     framed(&mut hash, root.as_os_str().as_encoded_bytes());
     framed(&mut hash, &data.head);
     framed(&mut hash, &data.branch);
     framed(&mut hash, &data.cached);
-    let mut remaining = CONTENT_LIMIT;
-    let mut paths = BTreeMap::new();
-    for (path, mut entry) in entries(data)? {
-        if entry.worktree {
-            framed(
-                &mut entry.hash,
-                &worktree::read(&root_fd, Path::new(path), &mut remaining)?,
-            );
-        }
-        let digest = entry.hash.finalize();
-        framed(&mut hash, path.as_bytes());
-        framed(&mut hash, &digest);
-        paths.insert(path.to_owned(), hex(&digest));
+    if selection.scope == Scope::Staged {
+        framed(&mut hash, &data.index);
     }
-    Ok(State {
-        root: root.to_owned(),
-        token: format!("v1:{}", hex(&hash.finalize())),
-        paths,
-    })
+    hash
 }
 
 #[cfg(unix)]
@@ -390,7 +800,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(not(unix))]
-fn build(_root: &Path, _data: &Metadata) -> Result<State> {
+fn build_selection(
+    _root: &Path,
+    _data: &Metadata,
+    _selection: &Selection,
+    _manifest: bool,
+) -> Result<State> {
     Err(ToolError::InternalError(
         "Checkout snapshots require Unix file access",
     ))

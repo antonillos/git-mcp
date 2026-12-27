@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -71,8 +72,8 @@ class Client:
         self.process.wait(timeout=15)
 
 
-def patch(client, repo, cursor=False):
-    args = {"directory": str(repo), "format": "patch", "max_bytes": PAGE}
+def patch(client, repo, cursor=False, page_size=PAGE):
+    args = {"directory": str(repo), "format": "patch", "max_bytes": page_size}
     if cursor:
         args["paginate"] = True
     chunks = []
@@ -90,7 +91,7 @@ def patch(client, repo, cursor=False):
             token = page["next_cursor"]
             if not token:
                 raise RuntimeError("Missing diff cursor")
-            args = {"directory": str(repo), "cursor": token, "max_bytes": PAGE}
+            args = {"directory": str(repo), "cursor": token, "max_bytes": page_size}
         else:
             if page["next_offset"] != offset:
                 raise RuntimeError("Unexpected patch offset")
@@ -189,6 +190,116 @@ def run(args):
         return {"trial": args.trial, "order": args.order, "results": results}
 
 
+def isolated_git(repo, *arguments):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update({"GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo),
+                "GIT_INDEX_FILE": str(repo / ".git" / "index")})
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *arguments],
+                          cwd=repo, env=env, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE).stdout
+
+
+def check_fixture(repo):
+    if repo.is_symlink() or not repo.is_dir() or (repo / ".git").is_symlink() or not (repo / ".git").is_dir():
+        raise RuntimeError("Performance fixture must be a local checkout with a .git directory")
+    for root, dirs, files in os.walk(repo, followlinks=False):
+        if any((Path(root) / name).is_symlink() for name in dirs + files):
+            raise RuntimeError("Performance fixture must not contain symlinks")
+
+
+def performance_case(client, repo, fixture, arm, case):
+    extension = "rs" if fixture == "rust" else "java"
+    name = f"source {0 if case == 'staged' else 1:02}.{extension}"
+    scope = {}
+    if arm == "candidate" and case == "staged":
+        scope["scope"] = "staged"
+    elif arm == "candidate" and case == "path":
+        scope["paths"] = [name]
+    arguments = {"directory": str(repo), **scope}
+    start = len(client.calls)
+    snapshot = client.tool("repo_snapshot", {**arguments, "token_only": True})["snapshot"]
+    valid = client.tool("repo_validate_snapshot", {**arguments, "snapshot": snapshot})
+    if valid.get("valid") is not True:
+        raise RuntimeError(f"{case} snapshot was not initially valid")
+    measured = client.calls[start:]
+    path = repo / name
+    original = path.read_bytes()
+    stat = path.stat()
+    if not original:
+        raise RuntimeError("Cannot mutate empty fixture file")
+    changed = bytes([original[0] ^ 1]) + original[1:]
+    original_oid = isolated_git(repo, "rev-parse", f":{name}") if case == "staged" else None
+    try:
+        path.write_bytes(changed)
+        if case == "staged":
+            isolated_git(repo, "add", "--", name)
+            if isolated_git(repo, "rev-parse", f":{name}") == original_oid:
+                raise RuntimeError("Staged mutation did not change the index")
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        invalid = client.tool("repo_validate_snapshot", {**arguments, "snapshot": snapshot})
+        if invalid.get("valid") is not False:
+            raise RuntimeError(f"{case} snapshot missed an equal-size mutation")
+    finally:
+        path.write_bytes(original)
+        if case == "staged":
+            isolated_git(repo, "add", "--", name)
+            if isolated_git(repo, "rev-parse", f":{name}") != original_oid:
+                raise RuntimeError("Failed to restore staged fixture")
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    return measured
+
+
+def run_performance(args):
+    with tempfile.TemporaryDirectory(prefix="git-performance-", dir=args.temp_parent) as temp:
+        temp = Path(temp)
+        results = []
+        for fixture in args.fixture:
+            sessions = []
+            patches = {}
+            for arm in args.order.split(","):
+                repo = temp / f"{fixture}-{arm}"
+                check_fixture(args.fixtures / fixture)
+                shutil.copytree(args.fixtures / fixture, repo, symlinks=True)
+                check_fixture(repo)
+                payload_dir = temp / f"payload-{fixture}-{arm}"
+                payload_dir.mkdir()
+                binary = args.baseline if arm == "baseline" else args.candidate
+                client = Client(binary, repo, payload_dir)
+                try:
+                    # Warm both servers with the same full snapshot and validation.
+                    warm = client.tool("repo_snapshot", {"directory": str(repo), "token_only": True})["snapshot"]
+                    if client.tool("repo_validate_snapshot", {"directory": str(repo), "snapshot": warm}).get("valid") is not True:
+                        raise RuntimeError("Warm snapshot validation failed")
+                    rounds = []
+                    for _ in range(2):
+                        cases = {}
+                        for case in ("full", "staged", "path"):
+                            calls = performance_case(client, repo, fixture, arm, case)
+                            count_tokens(calls, args.tokenizer)
+                            cases[case] = {"calls": calls, "initially_valid": True,
+                                           "mutation_detected": True}
+                        start = len(client.calls)
+                        result = patch(client, repo, cursor=True, page_size=4096)
+                        calls = client.calls[start:]
+                        count_tokens(calls, args.tokenizer)
+                        cases["patch"] = {"calls": calls}
+                        if arm in patches and patches[arm] != result:
+                            raise RuntimeError("Patch changed between rounds")
+                        patches[arm] = result
+                        rounds.append(cases)
+                finally:
+                    client.close()
+                sessions.append({"arm": arm, "rounds": rounds})
+            if patches["baseline"] != patches["candidate"]:
+                raise RuntimeError("Baseline and candidate patches differ")
+            if not patches["baseline"] or "diff --git " not in patches["baseline"]:
+                raise RuntimeError("Patch is not a reviewable source diff")
+            results.append({"fixture": fixture, "patch_sha256": digest(patches["baseline"]),
+                            "patch_bytes": len(patches["baseline"].encode()),
+                            "sessions": sessions})
+        return {"trial": args.trial, "order": args.order, "performance": True, "results": results}
+
+
 def prepare(root, seeds):
     root.mkdir(parents=True, exist_ok=True)
     if any((root / name).exists() for name in seeds):
@@ -228,6 +339,7 @@ def main():
                "Then run with --baseline FILE --tokenizer FILE --trial ID --order baseline,candidate.")
     parser.add_argument("--fixtures", type=Path, required=True, help="Directory containing rust and java checkouts")
     parser.add_argument("--prepare", action="store_true", help="Create disposable fixtures from seeds")
+    parser.add_argument("--performance", action="store_true", help="Compare snapshot and paginated patch performance")
     parser.add_argument("--rust-seed", type=Path)
     parser.add_argument("--java-seed", type=Path)
     parser.add_argument("--baseline", type=Path, help="Baseline git-mcp executable")
@@ -252,7 +364,7 @@ def main():
     args.fixture = args.fixture or ["rust", "java"]
     if args.temp_parent:
         args.temp_parent.mkdir(parents=True, exist_ok=True)
-    print(json.dumps(run(args), indent=2, ensure_ascii=False))
+    print(json.dumps(run_performance(args) if args.performance else run(args), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

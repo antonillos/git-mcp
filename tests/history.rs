@@ -135,6 +135,39 @@ fn historical_reads_are_bounded_and_preserve_index() {
 }
 
 #[test]
+fn historical_file_reads_follow_replacement_refs_in_the_same_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().canonicalize().unwrap();
+    git(&repo, &["init"]);
+    fs::write(repo.join("file"), "original\n").unwrap();
+    git(&repo, &["add", "file"]);
+    git(&repo, &["commit", "-m", "original"]);
+    git(&repo, &["tag", "original"]);
+    fs::write(repo.join("file"), "replacement\n").unwrap();
+    git(&repo, &["commit", "-am", "replacement"]);
+    let mut client = Client::new(&repo);
+    let args = json!({"directory":repo,"ref":"original","path":"file"});
+
+    let original = client.call("repo_show", args.clone());
+    assert_eq!(
+        original["structuredContent"]["output"], "original\n",
+        "{original}"
+    );
+    git(&repo, &["replace", "original", "HEAD"]);
+    let replaced = client.call("repo_show", args.clone());
+    assert_eq!(
+        replaced["structuredContent"]["output"], "replacement\n",
+        "{replaced}"
+    );
+    git(&repo, &["replace", "-d", "original"]);
+    let restored = client.call("repo_show", args);
+    assert_eq!(
+        restored["structuredContent"]["output"], "original\n",
+        "{restored}"
+    );
+}
+
+#[test]
 fn default_history_ranges_stop_at_the_limit_or_eof() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
