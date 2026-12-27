@@ -6,6 +6,11 @@ description: Inspect trusted local Git checkouts and compare tracked changes, an
 Pass the absolute checkout or linked worktree root as directory on every call.
 Start with repo_inspect. Set `compact: true` to omit the directory, null base and empty requested shortstats while retaining branch, HEAD, status counts and populated fields. Request summary only when staged and unstaged
 shortstats are useful. Pass base to resolve a known commit or branch.
+
+When `search-mcp` is available, check coverage with `search_status` for each checkout or linked worktree. Pass its exact absolute root as `directory` on every search call.
+Use `find_files` for file discovery, `grep` for one literal and `multi_grep` for alternatives. Scope known files with `include`.
+If the operation is unavailable or the checkout is outside its roots, use a fallback scoped to the same checkout. Keep Git change detection and review in `git-mcp`.
+
 Use repo_diff in stat format first. Choose unstaged, staged or base mode.
 For base mode supply a commit ID or ref in base. Request patch format only
 for relevant literal relative paths. Stat output is capped and may be truncated;
