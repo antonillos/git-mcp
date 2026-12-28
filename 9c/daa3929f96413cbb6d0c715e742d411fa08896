@@ -1,0 +1,44 @@
+Cargo.lock
+  h_b22ae856ec9caf 545
+Cargo.toml
+  h_b22ae856ec9caf 23
+README.md
+  h_b22ae856ec9caf 129-137
+skills/git-mcp/SKILL.md
+  h_b22ae856ec9caf 11-12,14-17
+src/git.rs
+  h_b22ae856ec9caf 19-20,100,372,375,378-385
+tests/diff_output.rs
+  h_b22ae856ec9caf 1-247
+tests/gix_utils_coverage.rs
+  h_b22ae856ec9caf 1-55
+vendor/gix-utils/src/btoi.rs
+  h_b22ae856ec9caf 27,37-43,111,179-189,194-195,197-203,207-218
+vendor/gix-utils/src/buffers.rs
+  h_b22ae856ec9caf 49
+vendor/gix-utils/src/decode.rs
+  h_b22ae856ec9caf 15,19-26
+vendor/gix-utils/src/interrupt.rs
+  h_b22ae856ec9caf 70-81,94
+vendor/gix-utils/src/io.rs
+  h_b22ae856ec9caf 25-37,40,53-54
+vendor/gix-utils/src/iter.rs
+  h_b22ae856ec9caf 20,24-26,28
+vendor/gix-utils/src/lib.rs
+  h_b22ae856ec9caf 52-54
+vendor/gix-utils/src/str.rs
+  h_b22ae856ec9caf 14,34-56,58-62,149-156,161-164,173-176
+vendor/gix-utils/src/tests.rs
+  h_b22ae856ec9caf 1-74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "9cdaa3929f96413cbb6d0c715e742d411fa08896",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
