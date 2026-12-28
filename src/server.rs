@@ -339,6 +339,50 @@ impl Server {
 #[tool_router(router = delivery_router)]
 impl Server {
     #[tool(
+        description = "Read an exact branch or tag from the verified origin push destination.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn git_ls_remote(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::LsRemote>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::ls_remote(&self.writes, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "Create a detached worktree at a full local commit ID or supply new_branch to create a branch.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn git_worktree_add(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<delivery::WorktreeAdd>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams("Invalid delivery arguments"));
+        };
+        let _guard = self.lock.lock().await;
+        delivery::worktree_add(&self.writes, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
         description = "Stage literal relative paths including deletions.",
         annotations(
             read_only_hint = false,

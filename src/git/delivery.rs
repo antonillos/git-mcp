@@ -509,7 +509,45 @@ async fn confirm_push(repo: &Repo, input: &Push, url: &str) -> Result<()> {
     ))
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LsRemote {
+    directory: PathBuf,
+    repository: String,
+    login: String,
+    reference: String,
+}
+
+pub async fn ls_remote(scope: &Scope, input: LsRemote) -> Result<Value> {
+    let repo = checkout(scope, &input.directory).await?;
+    let reference = &input.reference;
+    validate_remote_ref(&repo, reference).await?;
+    let (login, url) = preflight(&repo, &input.repository).await?;
+    if login != input.login {
+        return Err(ToolError::InvalidParams("Unexpected SSH identity"));
+    }
+    let oid = tokio::time::timeout(Duration::from_secs(15), remote_oid(&repo, &url, reference))
+        .await
+        .map_err(|_| ToolError::Timeout("Remote query timed out"))??;
+    Ok(json!({"remote":"origin","reference":reference,"oid":oid}))
+}
+
+async fn validate_remote_ref(repo: &Repo, reference: &str) -> Result<()> {
+    if !reference.starts_with("refs/heads/") && !reference.starts_with("refs/tags/") {
+        return Err(ToolError::InvalidParams(
+            "Expected a full branch or tag ref",
+        ));
+    }
+    repo.read(&["check-ref-format", reference]).await?;
+    Ok(())
+}
+
 async fn remote_matches(repo: &Repo, input: &Push, url: &str) -> Result<bool> {
+    let reference = format!("refs/heads/{}", input.branch);
+    Ok(remote_oid(repo, url, &reference).await?.as_ref() == Some(&input.commit))
+}
+
+async fn remote_oid(repo: &Repo, url: &str, reference: &str) -> Result<Option<String>> {
     let mut cmd = git(repo);
     cmd.env("GIT_SSH_COMMAND", SSH)
         .env("GIT_SSH_VARIANT", "ssh")
@@ -522,12 +560,92 @@ async fn remote_matches(repo: &Repo, input: &Push, url: &str) -> Result<bool> {
     let (success, expanded) =
         capture(git(repo).args(["ls-remote", "--get-url", "--", url])).await?;
     if !success || expanded.strip_suffix('\n') != Some(url) {
-        return Ok(false);
+        return Err(failed());
     }
-    let reference = format!("refs/heads/{}", input.branch);
     let (success, output) =
-        capture(cmd.args(["ls-remote", "--exit-code", "--refs", "--", url, &reference])).await?;
-    Ok(success && output == format!("{}\t{reference}\n", input.commit))
+        capture(cmd.args(["ls-remote", "--refs", "--", url, reference])).await?;
+    if !success {
+        return Err(failed());
+    }
+    parse_remote_oid(&output, reference)
+}
+
+fn parse_remote_oid(output: &str, reference: &str) -> Result<Option<String>> {
+    if output.is_empty() {
+        return Ok(None);
+    }
+    let oid = output
+        .strip_suffix(&format!("\t{reference}\n"))
+        .ok_or_else(failed)?;
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(failed());
+    }
+    Ok(Some(oid.to_owned()))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeAdd {
+    directory: PathBuf,
+    path: PathBuf,
+    commit: String,
+    new_branch: Option<String>,
+}
+
+fn worktree_path(scope: &Scope, path: &Path) -> Result<PathBuf> {
+    let invalid = || ToolError::InvalidParams("Expected a new absolute worktree path");
+    let name = path.file_name().ok_or_else(invalid)?;
+    let parent = path
+        .parent()
+        .ok_or_else(invalid)?
+        .canonicalize()
+        .map_err(|_| invalid())?;
+    let target = parent.join(name);
+    if target.as_os_str() != path.as_os_str() || target.symlink_metadata().is_ok() {
+        return Err(invalid());
+    }
+    if !scope.subtrees.iter().any(|root| parent.starts_with(root)) {
+        return Err(ToolError::RootNotAllowed(
+            "Expected a writable destination subtree",
+        ));
+    }
+    if target.iter().any(|part| part.eq_ignore_ascii_case(".git")) {
+        return Err(invalid());
+    }
+    Ok(target)
+}
+
+pub async fn worktree_add(scope: &Scope, input: WorktreeAdd) -> Result<Value> {
+    let repo = checkout(scope, &input.directory).await?;
+    let path = worktree_path(scope, &input.path)?;
+    if repo.resolve(&input.commit).await? != input.commit {
+        return Err(ToolError::InvalidParams("Expected a full local commit ID"));
+    }
+    let mut cmd = repo.command(&["worktree", "add"]);
+    worktree_branch(&repo, &mut cmd, input.new_branch.as_deref()).await?;
+    run(cmd
+        .arg("--")
+        .arg(&path)
+        .arg(&input.commit)
+        .stdout(Stdio::null()))
+    .await?;
+    Ok(
+        json!({"path":path,"head":input.commit,"branch":input.new_branch,"detached":input.new_branch.is_none()}),
+    )
+}
+
+async fn worktree_branch(repo: &Repo, cmd: &mut Command, branch: Option<&str>) -> Result<()> {
+    if let Some(branch) = branch {
+        if branch.starts_with('-') {
+            return Err(ToolError::InvalidParams("Invalid branch"));
+        }
+        repo.read(&["check-ref-format", &format!("refs/heads/{branch}")])
+            .await?;
+        cmd.args(["-b", branch]);
+    } else {
+        cmd.arg("--detach");
+    }
+    Ok(())
 }
 
 async fn push_ref(repo: &Repo, input: &Push) -> Result<()> {

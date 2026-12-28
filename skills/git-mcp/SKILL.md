@@ -50,6 +50,25 @@ worktree root. The server trusts SSH Ed25519 keys supplied through repeated
 --pre-push-signer options. Verify the base against the intended destination
 and use the returned HEAD for the push. Check the SHA-256 fingerprint and
 report any failed signature. Use repo_inspect to check for working changes.
+## Remote refs and worktrees
+
+Both tools require `--allow-write` and a writable source `directory`.
+Check the live catalog before use. Never expand permissions automatically.
+
+- `git_ls_remote` checks the verified origin push URL. Confirm the expected
+  SSH account with `git_remote_info`. Pass `directory`, `repository` (owner/repo),
+  `login` and an exact `reference` such as `refs/heads/main` or `refs/tags/v1`.
+  Compare `oid` with the expected ID. A missing ref returns null. Annotated
+  tags return the tag object ID. Never retry a push blindly.
+- `git_worktree_add` takes `directory`, a new canonical absolute `path` and
+  a full local commit SHA as `commit`. The parent must exist under an explicit
+  write subtree. Bare `--allow-write` alone cannot authorize a new path.
+  Omit `new_branch` for detached review or supply a fresh branch name.
+  Neither tool fetches objects. Verify the resulting checkout with
+  `repo_inspect` and check `repo_worktrees` before retrying an uncertain call.
+
+## Push verification
+
 For authorized pushes check git_remote_info with the expected owner/repo.
 git_remote_info resolves SSH host aliases in scp-like and `ssh://` push URLs
 via `ssh -G` to the effective host and requires exactly one GitHub origin

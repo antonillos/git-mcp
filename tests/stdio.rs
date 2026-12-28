@@ -221,6 +221,9 @@ fn inspect_and_compare() {
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 11);
+    for name in ["git_ls_remote", "git_worktree_add"] {
+        assert!(!tools.iter().any(|tool| tool["name"] == name));
+    }
     let schema = &tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["inputSchema"];
     assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
     assert_eq!(schema["then"]["required"], json!(["base"]));
@@ -629,7 +632,11 @@ fn delivery_scope() {
     git(dir, &["init", "-b", "main"]);
     let mut c = Client::start(dir, true);
     let list = c.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 19);
+    for name in ["git_ls_remote", "git_worktree_add"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
     for paths in [json!([]), json!([".."]), json!(["."]), json!(["/a"])] {
         c.reject("git_stage", json!({"directory":dir,"paths":paths}));
     }
@@ -670,6 +677,63 @@ fn delivery_scope() {
     c.reject("git_stage", linked_args.clone());
     let mut other = Client::start(&linked, true);
     assert_eq!(other.ok("git_stage", linked_args)["ok"], true);
+}
+
+#[test]
+fn scoped_worktree_add() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("source");
+    fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-b", "main"]);
+    git(&dir, &["commit", "--allow-empty", "-m", "base"]);
+    let mut reader = Client::new(&root);
+    let oid = reader.ok("repo_inspect", json!({"directory":dir}))["head"].clone();
+    let target = root.join("review");
+    let args = json!({"directory":dir,"path":target,"commit":oid});
+    reader.reject("git_worktree_add", args.clone());
+    reader.reject("git_ls_remote", json!({"directory":dir}));
+    Client::start(&dir, true).reject("git_worktree_add", args.clone());
+    Client::scoped(&root, false, Some(&dir)).reject("git_worktree_add", args.clone());
+    let mut c = Client::scoped(&root, true, Some(&root));
+    for path in [
+        dir.clone(),
+        dir.join(".git/bad"),
+        root.join("missing/new"),
+        "relative".into(),
+    ] {
+        c.reject(
+            "git_worktree_add",
+            json!({"directory":dir,"path":path,"commit":oid}),
+        );
+    }
+    for (key, value) in [
+        ("commit", "HEAD"),
+        ("new_branch", "-bad"),
+        ("new_branch", "bad..ref"),
+        ("force", "yes"),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = json!(value);
+        c.reject("git_worktree_add", bad);
+    }
+    assert!(!target.exists());
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    assert_eq!(c.ok("git_worktree_add", args.clone())["detached"], true);
+    let state = reader.ok("repo_inspect", json!({"directory":target}));
+    assert_eq!(state["head"], oid);
+    assert_eq!(state["detached"], true);
+    c.reject("git_worktree_add", args);
+    let branch = root.join("feature");
+    c.ok(
+        "git_worktree_add",
+        json!({"directory":dir,"path":branch,"commit":oid,"new_branch":"topic/test"}),
+    );
+    assert_eq!(
+        reader.ok("repo_inspect", json!({"directory":branch}))["branch"],
+        "topic/test"
+    );
+    assert_eq!(index, fs::read(dir.join(".git/index")).unwrap());
 }
 
 #[cfg(unix)]
@@ -874,6 +938,14 @@ esac
     let delivered = c.ok("git_push", push.clone());
     assert_eq!(delivered["commit"], *oid);
     assert_eq!(delivered["remote_verified"], true);
+    let mut lookup = json!({"directory":dir,"repository":"owner/demo","login":"owner","reference":"refs/heads/main"});
+    assert_eq!(c.ok("git_ls_remote", lookup.clone())["oid"], *oid);
+    lookup["reference"] = json!("refs/tags/missing");
+    assert!(c.ok("git_ls_remote", lookup.clone())["oid"].is_null());
+    for invalid in ["refs/heads/*", "--upload-pack", "HEAD"] {
+        lookup["reference"] = json!(invalid);
+        c.reject("git_ls_remote", lookup.clone());
+    }
     assert_eq!(preview["preflight"], delivered["preflight"]);
     fs::write(dir.join(".git/block-verification"), "").unwrap();
     let uncertain = c.call("git_push", push);

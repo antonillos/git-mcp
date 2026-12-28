@@ -284,7 +284,22 @@ obtain authorization before committing or publishing.
 | `git_commit` | `message`, optional `expected_snapshot` | Check the snapshot when supplied, sign the entire index and verify the resulting commit. Limit 8192 bytes. |
 | `git_verify_commit` | `commit` | Verify a full commit ID using Git's configured trust policy. |
 | `git_remote_info` | `repository` | Check the effective origin push URL and return the authenticated SSH login. |
+| `git_ls_remote` | `repository`, `login`, `reference` | Query one exact branch or tag at the verified origin push URL. |
+| `git_worktree_add` | `path`, `commit`, optional `new_branch` | Create a detached worktree or a new branch at a full local commit ID. |
 | `git_push` | `repository`, `login`, `branch`, `commit` | Verify the signed HEAD and expected identity, then push its SHA to the same branch without force. |
+
+Both new tools require `--allow-write`. For example, call `git_ls_remote`
+with `directory`, `repository`, `login` and `"reference": "refs/heads/main"`.
+Compare `oid` to the expected SHA. An absent branch or tag returns null.
+Annotated tags return the tag object ID. The query never fetches objects.
+
+To review a commit already present locally, call `git_worktree_add` with
+`directory`, `"path": "/trusted/reviews/pr-42"` and the full SHA as `commit`.
+The source must be writable and the destination must be a new canonical
+absolute path with an existing parent under an explicit write subtree
+such as `--allow-write /trusted/reviews`. Bare `--allow-write` alone cannot
+authorize a new path. Omit `new_branch` for detached HEAD or supply a fresh
+branch name. Existing paths and branches are never overwritten.
 
 Use `owner/repo` for `repository`. Only one effective origin destination
 matching `git@github.com:owner/repo.git` is supported. SSH uses batch mode,
