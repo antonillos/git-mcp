@@ -1,0 +1,16 @@
+register.py
+  h_b22ae856ec9caf 14-16,18-32
+tests/registration.py
+  h_b22ae856ec9caf 1,71-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "751bdf29a99e81474cd9d448c58e129846b61df6",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
