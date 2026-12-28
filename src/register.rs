@@ -26,14 +26,25 @@ struct Flags {
     signers: Vec<String>,
 }
 
+fn argument_label(flag: &str) -> String {
+    let name = flag.split('=').next().unwrap_or_default();
+    if name.starts_with('-') {
+        return format!("{:?}", name.chars().take(64).collect::<String>());
+    }
+    "<positional value>".into()
+}
+
 impl Flags {
     fn parse(args: &[String]) -> Result<Self> {
         let mut flags = Self::default();
         let mut tokens = args.iter().peekable();
         while let Some(flag) = tokens.next() {
-            flags.parse_flag(flag, &mut tokens)?;
+            let index = args.len() - tokens.len();
+            flags.parse_flag(flag, &mut tokens).map_err(|reason| {
+                let label = argument_label(flag);
+                format!("Unexpected git-mcp command. Argument #{index} {label}: {reason}")
+            })?;
         }
-        flags.validate()?;
         Ok(flags)
     }
 
@@ -43,26 +54,29 @@ impl Flags {
         tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>,
     ) -> Result<()> {
         match flag {
-            ROOT => self
-                .roots
-                .push(tokens.next_if(|s| operand(s)).ok_or(UNEXPECTED)?.clone()),
-            SIGNER => self
-                .signers
-                .push(tokens.next_if(|s| operand(s)).ok_or(UNEXPECTED)?.clone()),
+            ROOT | SIGNER => {
+                let value = tokens
+                    .next_if(|s| operand(s))
+                    .ok_or("expected a non-empty value after this option, not another flag")?;
+                match flag {
+                    ROOT => self.roots.push(value.clone()),
+                    _ => self.signers.push(value.clone()),
+                }
+            }
             WRITE => self.writes.push(
                 tokens
                     .next_if(|s| operand(s))
                     .map_or_else(|| WRITE.to_owned(), |scope| format!("{SCOPE}{scope}")),
             ),
             scoped if scoped.starts_with(SCOPE) => self.writes.push(flag.to_owned()),
-            _ => return Err(UNEXPECTED.into()),
+            _ => return Err("unrecognized argument".into()),
         }
-        Ok(())
+        self.validate()
     }
 
     fn validate(&self) -> Result<()> {
         if self.global() && self.writes.iter().any(|flag| flag.starts_with(SCOPE)) {
-            return Err(UNEXPECTED.into());
+            return Err("cannot combine global and scoped --allow-write".into());
         }
         Ok(())
     }
@@ -84,7 +98,7 @@ struct Registration {
 impl Registration {
     fn command(&self, binary: &str, args: &[String]) -> Result<Vec<String>> {
         if Path::new(binary).file_name().and_then(|p| p.to_str()) != Some(NAME) {
-            return Err(UNEXPECTED.into());
+            return Err("Expected command[0] to name the git-mcp executable".into());
         }
         let existing = Flags::parse(args)?;
         self.check_roots(&existing)?;

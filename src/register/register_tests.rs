@@ -45,7 +45,7 @@ fn rejects_new_or_missing_signer_operands() {
             .err()
             .unwrap()
             .to_string(),
-        UNEXPECTED
+        "Unexpected git-mcp command. Argument #1 \"--pre-push-signer\": expected a non-empty value after this option, not another flag"
     );
 }
 

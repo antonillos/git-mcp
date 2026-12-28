@@ -316,9 +316,20 @@ fn interleaved_opencode_registration_is_idempotent() {
 fn interleaved_opencode_rejects_unknown_flag() {
     let f = Fixture::new();
     let original = f.previous(&["--root", f.root(), "--allow-write", "--unknown"]);
-    f.error(&["--root", f.root()], "Unexpected git-mcp command");
+    f.error(
+        &["--root", f.root()],
+        "Argument #4 \"--unknown\": unrecognized argument",
+    );
     assert_eq!(f.get(JSON), original);
-    f.error(&["--bogus"], "Unexpected git-mcp command");
+    f.error(
+        &["--bogus"],
+        "Argument #1 \"--bogus\": unrecognized argument",
+    );
+    f.error(&["--root", "--bogus"], "Argument #1 \"--root\": expected");
+    f.error(
+        &["--allow-write", "--allow-write=/tmp"],
+        "Argument #2 \"--allow-write\": cannot combine global and scoped",
+    );
 }
 
 #[test]
@@ -467,6 +478,10 @@ fn rejects_missing_or_nonlocal_command_and_nonobject() {
         (
             r#"{"mcp":{"git-mcp":{"type":"remote","command":[]}}}"#,
             "Expected local OpenCode registration",
+        ),
+        (
+            r#"{"mcp":{"git-mcp":{"type":"local","command":["git-mcp",42]}}}"#,
+            "Expected command[1] to be a string",
         ),
         (r#"{"mcp":[]}"#, "Expected a JSON object"),
     ] {

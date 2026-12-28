@@ -1,4 +1,4 @@
-use super::{NAME, Registration, Result, SYMLINK, UNEXPECTED, check_parents, symlink};
+use super::{NAME, Registration, Result, SYMLINK, check_parents, symlink};
 use serde_json::{Value, value::RawValue};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -262,12 +262,22 @@ fn walk(
 }
 
 fn replace(text: &str, span: Range<usize>, data: &Value, input: &Registration) -> Result<String> {
-    if data["type"] != "local" || !data["command"].is_array() {
+    if data["type"] != "local" {
         return Err("Expected local OpenCode registration".into());
     }
-    let args: Vec<String> =
-        serde_json::from_value(data["command"].clone()).map_err(|_| UNEXPECTED)?;
-    let (binary, args) = args.split_first().ok_or(UNEXPECTED)?;
+    let args = data["command"]
+        .as_array()
+        .ok_or("Expected a command array")?
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("Expected command[{index}] to be a string"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let (binary, args) = args.split_first().ok_or("Missing command[0] executable")?;
     Ok(splice(text, span, &array(&input.command(binary, args)?)?))
 }
 
