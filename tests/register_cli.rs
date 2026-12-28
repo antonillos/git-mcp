@@ -313,6 +313,41 @@ fn interleaved_opencode_registration_is_idempotent() {
 }
 
 #[test]
+fn normalizes_existing_signers_without_adding_trust() {
+    let f = Fixture::new();
+    f.previous(&[
+        "--pre-push-signer=/keys/a=b.pub",
+        "--pre-push-signer",
+        "/keys/a=b.pub",
+    ]);
+    f.ok(&["--root", f.root()]);
+    assert_eq!(
+        f.command(),
+        json!([
+            BIN,
+            "--pre-push-signer",
+            "/keys/a=b.pub",
+            "--root",
+            f.root()
+        ])
+    );
+    let saved = f.get(JSON);
+    f.ok(&["--root", f.root()]);
+    f.error(&["--pre-push-signer=/keys/new.pub"], "Unexpected git-mcp");
+    assert_eq!(f.get(JSON), saved);
+}
+
+#[test]
+fn rejects_invalid_inline_signers_without_rewriting_opencode() {
+    let f = Fixture::new();
+    for flag in ["--pre-push-signer=", "--pre-push-signer=--root"] {
+        let original = f.previous(&[flag]);
+        f.error(&["--root", f.root()], "expected a non-empty signer path");
+        assert_eq!(f.get(JSON), original);
+    }
+}
+
+#[test]
 fn interleaved_opencode_rejects_unknown_flag() {
     let f = Fixture::new();
     let original = f.previous(&["--root", f.root(), "--allow-write", "--unknown"]);

@@ -69,9 +69,20 @@ impl Flags {
                     .map_or_else(|| WRITE.to_owned(), |scope| format!("{SCOPE}{scope}")),
             ),
             scoped if scoped.starts_with(SCOPE) => self.writes.push(flag.to_owned()),
-            _ => return Err("unrecognized argument".into()),
+            _ => return self.parse_inline_signer(flag),
         }
         self.validate()
+    }
+
+    fn parse_inline_signer(&mut self, flag: &str) -> Result<()> {
+        let Some((SIGNER, value)) = flag.split_once('=') else {
+            return Err("unrecognized argument".into());
+        };
+        if !operand(value) {
+            return Err("expected a non-empty signer path, not another flag".into());
+        }
+        self.signers.push(value.to_owned());
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
