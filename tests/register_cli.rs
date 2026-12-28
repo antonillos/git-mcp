@@ -313,6 +313,31 @@ fn interleaved_opencode_registration_is_idempotent() {
 }
 
 #[test]
+fn normalizes_inline_roots_and_preserves_write_boundaries() {
+    let f = Fixture::new();
+    let root = f.directory("a=b");
+    let inline = format!("--root={root}");
+    let original = f.previous(&[&inline, "--allow-write"]);
+    f.error(&["--root", f.root()], "Cannot add roots");
+    assert_eq!(f.get(JSON), original);
+    f.ok(&["--root", &root]);
+    assert_eq!(f.command(), json!([BIN, "--allow-write", "--root", root]));
+    let saved = f.get(JSON);
+    f.ok(&[&inline]);
+    assert_eq!(f.get(JSON), saved);
+}
+
+#[test]
+fn rejects_invalid_inline_roots_without_rewriting_opencode() {
+    let f = Fixture::new();
+    for flag in ["--root=", "--root=--allow-write"] {
+        let original = f.previous(&[flag]);
+        f.error(&["--root", f.root()], "expected a non-empty root path");
+        assert_eq!(f.get(JSON), original);
+    }
+}
+
+#[test]
 fn normalizes_existing_signers_without_adding_trust() {
     let f = Fixture::new();
     f.previous(&[
