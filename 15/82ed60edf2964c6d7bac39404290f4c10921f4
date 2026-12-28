@@ -1,0 +1,26 @@
+skills/git-mcp/SKILL.md
+  h_b22ae856ec9caf 13-14,23-25,28-34,36-39,42-43
+src/git.rs
+  h_b22ae856ec9caf 17-18,73-74,215-232,263-320,357-364,371-373,390-411
+src/git/delivery.rs
+  h_b22ae856ec9caf 10-17,26-35,54,62,67-69,111-114,118,168-216,286,288-308,311-329,331-384,395,397-410,414,418,437-438,464-473,475,491
+src/server.rs
+  h_b22ae856ec9caf 185
+tests/registration.py
+  h_b22ae856ec9caf 10-19
+tests/stdio.rs
+  h_b22ae856ec9caf 9-20,25,57,62,230-384,477,603,606-617,665-708,710-764,774-775,778-785,817-851
+tests/unit/delivery_parsing.rs
+  h_b22ae856ec9caf 1-38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "1582ed60edf2964c6d7bac39404290f4c10921f4",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
