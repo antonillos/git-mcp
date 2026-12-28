@@ -34,6 +34,13 @@ fn argument_label(flag: &str) -> String {
     "<positional value>".into()
 }
 
+fn next_path(tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) -> Result<String> {
+    tokens
+        .next_if(|s| operand(s))
+        .cloned()
+        .ok_or_else(|| "expected a non-empty value after this option, not another flag".into())
+}
+
 impl Flags {
     fn parse(args: &[String]) -> Result<Self> {
         let mut flags = Self::default();
@@ -54,15 +61,8 @@ impl Flags {
         tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>,
     ) -> Result<()> {
         match flag {
-            ROOT | SIGNER => {
-                let value = tokens
-                    .next_if(|s| operand(s))
-                    .ok_or("expected a non-empty value after this option, not another flag")?;
-                match flag {
-                    ROOT => self.roots.push(value.clone()),
-                    _ => self.signers.push(value.clone()),
-                }
-            }
+            ROOT => self.roots.push(next_path(tokens)?),
+            SIGNER => self.signers.push(next_path(tokens)?),
             WRITE => self.writes.push(
                 tokens
                     .next_if(|s| operand(s))

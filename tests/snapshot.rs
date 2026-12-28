@@ -10,6 +10,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod common;
+
 struct Client {
     child: Child,
     output: BufReader<ChildStdout>,
@@ -26,6 +28,7 @@ impl Client {
             command.arg("--allow-write").arg(write).env("HOME", root);
         }
         let mut child = command
+            .env("PATH", common::fixture_path())
             .arg("--root")
             .arg(root)
             .stdin(Stdio::piped())

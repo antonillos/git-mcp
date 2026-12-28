@@ -338,6 +338,57 @@ fn rejects_invalid_inline_roots_without_rewriting_opencode() {
 }
 
 #[test]
+fn inline_registration_is_stable_across_clients() {
+    let f = Fixture::new();
+    let root = f.directory("a=b");
+    let inline = format!("--root={root}");
+    f.put(
+        TOML,
+        "[mcp_servers.git-mcp]\ncommand = '/bin/git-mcp'\nargs = ['--pre-push-signer=/a=b']\n",
+    );
+    f.previous(&["--pre-push-signer", "/a=b", &inline]);
+    f.ok(&[&inline]);
+    let saved = (f.get(TOML), f.get(JSON));
+    let doc = saved.0.parse::<toml_edit::DocumentMut>().unwrap();
+    let args = doc["mcp_servers"]["git-mcp"]["args"].as_array().unwrap();
+    let expected = ["--pre-push-signer", "/a=b", "--root", &root];
+    assert!(args.iter().map(|v| v.as_str().unwrap()).eq(expected));
+    assert_eq!(
+        f.command(),
+        json!([BIN, "--pre-push-signer", "/a=b", "--root", root])
+    );
+    f.ok(&["--root", &root]);
+    assert_eq!((f.get(TOML), f.get(JSON)), saved);
+}
+
+#[test]
+fn rejected_registration_preserves_both_clients() {
+    let f = Fixture::new();
+    f.ok(&["--root", f.root()]);
+    let saved = (f.get(TOML), f.get(JSON));
+    for args in [
+        vec!["--root="],
+        vec!["--pre-push-signer=/key"],
+        vec!["--pre-push-signer", "/key"],
+    ] {
+        f.error(&args, "Unexpected git-mcp");
+        assert_eq!((f.get(TOML), f.get(JSON)), saved);
+    }
+    let other = f.directory("other");
+    for flag in [
+        "--root=",
+        "--root=--bad",
+        "--pre-push-signer=",
+        "--pre-push-signer=--bad",
+    ] {
+        let invalid = f.previous(&[flag]);
+        f.error(&["--root", &other], "Unexpected git-mcp");
+        assert_eq!(f.get(TOML), saved.0);
+        assert_eq!(f.get(JSON), invalid);
+    }
+}
+
+#[test]
 fn normalizes_existing_signers_without_adding_trust() {
     let f = Fixture::new();
     f.previous(&[
