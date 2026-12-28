@@ -1,0 +1,19 @@
+README.md
+  s_63556080dc2822::t_1a59cec105e234 287-288,291-303
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "bb875f824547a9ecaaacdde29749b3a64e34ec79",
+  "prompts": {},
+  "sessions": {
+    "s_63556080dc2822": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bc75-a426-7062-861c-ab7b7e246131",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
