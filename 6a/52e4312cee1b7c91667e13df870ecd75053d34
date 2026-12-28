@@ -1,0 +1,36 @@
+Cargo.lock
+  h_b22ae856ec9caf 252,592-600,724-762,888-896
+Cargo.toml
+  h_b22ae856ec9caf 17
+README.md
+  h_b22ae856ec9caf 16-17,28
+deny.toml
+  h_b22ae856ec9caf 7-17
+install.sh
+  h_b22ae856ec9caf 94-96
+src/main.rs
+  h_b22ae856ec9caf 2,5-36,39-49
+src/register.rs
+  h_b22ae856ec9caf 1-283
+src/register/codex.rs
+  h_b22ae856ec9caf 1-103
+src/register/opencode.rs
+  h_b22ae856ec9caf 1-308
+src/register/register_tests.rs
+  h_b22ae856ec9caf 1-38
+src/server.rs
+  h_b22ae856ec9caf 13-14,322
+tests/register_cli.rs
+  h_b22ae856ec9caf 1-523
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "6a52e4312cee1b7c91667e13df870ecd75053d34",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
