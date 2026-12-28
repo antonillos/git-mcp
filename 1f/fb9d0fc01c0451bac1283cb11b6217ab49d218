@@ -1,0 +1,14 @@
+.github/workflows/verify.yml
+  h_b22ae856ec9caf 29-35,37,39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "1ffb9d0fc01c0451bac1283cb11b6217ab49d218",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
