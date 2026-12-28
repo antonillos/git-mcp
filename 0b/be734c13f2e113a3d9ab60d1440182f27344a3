@@ -1,0 +1,50 @@
+.github/workflows/verify.yml
+  h_b22ae856ec9caf 38
+Cargo.lock
+  h_b22ae856ec9caf 552,1754-1762,2004-2042,2209-2217
+Cargo.toml
+  h_b22ae856ec9caf 19-20
+README.md
+  h_b22ae856ec9caf 16-17,28
+deny.toml
+  h_b22ae856ec9caf 7-17
+install.sh
+  h_b22ae856ec9caf 94-96
+skills/git-mcp/SKILL.md
+  h_b22ae856ec9caf 13-14,23-25,28-34,41-44,47-48
+src/git.rs
+  h_b22ae856ec9caf 18-19,74-75,220-237,268-325,362-369,376-378,395-416
+src/git/delivery.rs
+  h_b22ae856ec9caf 10-17,26-35,54,62,67-69,111-114,118,168-216,286,288-308,311-329,331-384,395,397-410,414,418,437-438,464-473,475,491
+src/git/pre_push.rs
+  h_b22ae856ec9caf 161-163,242-282
+src/main.rs
+  h_b22ae856ec9caf 2,5-36,39-49
+src/register.rs
+  h_b22ae856ec9caf 1-305
+src/register/codex.rs
+  h_b22ae856ec9caf 1-103
+src/register/opencode.rs
+  h_b22ae856ec9caf 1-308
+src/register/register_tests.rs
+  h_b22ae856ec9caf 1-86
+src/server.rs
+  h_b22ae856ec9caf 16,213
+tests/register_cli.rs
+  h_b22ae856ec9caf 1-523
+tests/stdio.rs
+  h_b22ae856ec9caf 9-20,25,57,62,322-476,569,695,698-709,757-800,802-856,866-867,870-877,909-943
+tests/unit/delivery_parsing.rs
+  h_b22ae856ec9caf 1-38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "0bbe734c13f2e113a3d9ab60d1440182f27344a3",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
