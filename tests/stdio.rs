@@ -80,7 +80,10 @@ impl Client {
                 .unwrap(),
         );
         let init = c.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
-        let icon = &init["result"]["serverInfo"]["icons"][0];
+        let server = &init["result"]["serverInfo"];
+        assert_eq!(server["name"], env!("CARGO_PKG_NAME"));
+        assert_eq!(server["version"], env!("CARGO_PKG_VERSION"));
+        let icon = &server["icons"][0];
         assert_eq!(icon["mimeType"], "image/svg+xml");
         assert!(
             icon["src"]

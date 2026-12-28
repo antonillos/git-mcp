@@ -478,6 +478,8 @@ impl ServerHandler for Server {
 
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         let icon = BASE64_STANDARD.encode(include_bytes!("../mcp-icon.svg"));
+        info.server_info.name = env!("CARGO_PKG_NAME").into();
+        info.server_info.version = env!("CARGO_PKG_VERSION").into();
         info.server_info.icons = Some(vec![
             rmcp::model::Icon::new(format!("data:image/svg+xml;base64,{icon}"))
                 .with_mime_type("image/svg+xml")
