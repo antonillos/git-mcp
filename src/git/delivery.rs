@@ -159,10 +159,13 @@ fn git(repo: &Repo) -> Command {
     cmd
 }
 
-async fn run(cmd: &mut Command) -> Result<()> {
+const STAGE_TIMEOUT: &str =
+    "Git staging timed out; inspect the index with repo_diff mode staged before retrying";
+
+async fn run(cmd: &mut Command, timeout_message: &'static str) -> Result<()> {
     let status = tokio::time::timeout(Duration::from_secs(60), cmd.status())
         .await
-        .map_err(|_| ToolError::Timeout("Check operation state before retrying"))?
+        .map_err(|_| ToolError::Timeout(timeout_message))?
         .map_err(|_| failed())?;
     if !status.success() {
         return Err(failed());
@@ -180,6 +183,7 @@ pub async fn stage(roots: &Scope, input: Stage) -> Result<Value> {
                     paths: input.paths,
                 },
                 &["add", "--"],
+                STAGE_TIMEOUT,
             )
             .await
         }
@@ -213,25 +217,39 @@ async fn stage_modified(repo: &Repo, dirs: &[PathBuf]) -> Result<()> {
     let paths = std::str::from_utf8(&bytes)
         .map_err(|_| ToolError::InvalidParams("Directory staging requires UTF-8 paths"))?;
     if !paths.is_empty() {
-        run(git(repo)
-            .args(["add", "-u", "--"])
-            .args(paths.split_terminator('\0')))
+        run(
+            git(repo)
+                .args(["add", "-u", "--"])
+                .args(paths.split_terminator('\0')),
+            STAGE_TIMEOUT,
+        )
         .await?;
     }
     Ok(())
 }
 
 pub async fn unstage(roots: &Scope, input: Paths) -> Result<Value> {
-    change_index(roots, input, &["reset", "-q", "--"]).await
+    change_index(
+        roots,
+        input,
+        &["reset", "-q", "--"],
+        "Git unstaging timed out; inspect the index with repo_diff mode staged before retrying",
+    )
+    .await
 }
 
-async fn change_index(roots: &Scope, input: Paths, args: &[&str]) -> Result<Value> {
+async fn change_index(
+    roots: &Scope,
+    input: Paths,
+    args: &[&str],
+    timeout_message: &'static str,
+) -> Result<Value> {
     validate_paths(&input.paths)?;
     if input.paths.is_empty() {
         return Err(ToolError::InvalidParams("Specify literal paths"));
     }
     let repo = checkout(roots, &input.directory).await?;
-    run(git(&repo).args(args).args(input.paths)).await?;
+    run(git(&repo).args(args).args(input.paths), timeout_message).await?;
     Ok(json!({"ok":true}))
 }
 
@@ -247,7 +265,11 @@ async fn verify(repo: &Repo, oid: &str) -> Result<()> {
     if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ToolError::InvalidParams("Expected a full commit ID"));
     }
-    run(git(repo).args(["verify-commit", "--", oid])).await
+    run(
+        git(repo).args(["verify-commit", "--", oid]),
+        "Git signature verification timed out; check the signing verifier before retrying",
+    )
+    .await
 }
 
 pub async fn verify_commit(roots: &Scope, input: Revision) -> Result<Value> {
@@ -270,7 +292,11 @@ pub async fn commit(roots: &Scope, input: Commit) -> Result<Value> {
     if let Some(expected) = &input.expected_snapshot {
         snapshot::require(&repo, expected).await?;
     }
-    run(git(&repo).args(["commit", "--quiet", "--gpg-sign", "-m", &input.message])).await?;
+    run(
+        git(&repo).args(["commit", "--quiet", "--gpg-sign", "-m", &input.message]),
+        "Signed Git commit timed out; inspect HEAD and the index before retrying",
+    )
+    .await?;
     verified_head(&repo).await
 }
 
@@ -450,7 +476,7 @@ async fn preflight(repo: &Repo, repository: &str) -> Result<(String, String)> {
         Ok((identity(repo, &host).await?, url))
     })
     .await
-    .map_err(|_| ToolError::Timeout("Remote verification timed out"))?
+    .map_err(|_| ToolError::Timeout("Git remote verification timed out; check SSH connectivity and identity before retrying"))?
 }
 
 pub async fn remote_info(roots: &Scope, input: Remote) -> Result<Value> {
@@ -498,9 +524,7 @@ async fn send_and_confirm(repo: &Repo, input: &Push, url: &str, result: &mut Val
 }
 
 async fn confirm_push(repo: &Repo, input: &Push, url: &str) -> Result<()> {
-    let verified =
-        tokio::time::timeout(Duration::from_secs(15), remote_matches(repo, input, url)).await;
-    if matches!(verified, Ok(Ok(true))) {
+    if matches!(remote_matches(repo, input, url).await, Ok(true)) {
         return Ok(());
     }
     Err(ToolError::GitError(
@@ -526,9 +550,7 @@ pub async fn ls_remote(scope: &Scope, input: LsRemote) -> Result<Value> {
     if login != input.login {
         return Err(ToolError::InvalidParams("Unexpected SSH identity"));
     }
-    let oid = tokio::time::timeout(Duration::from_secs(15), remote_oid(&repo, &url, reference))
-        .await
-        .map_err(|_| ToolError::Timeout("Remote query timed out"))??;
+    let oid = remote_oid(&repo, &url, reference).await?;
     Ok(json!({"remote":"origin","reference":reference,"oid":oid}))
 }
 
@@ -548,6 +570,17 @@ async fn remote_matches(repo: &Repo, input: &Push, url: &str) -> Result<bool> {
 }
 
 async fn remote_oid(repo: &Repo, url: &str, reference: &str) -> Result<Option<String>> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        read_remote_oid(repo, url, reference),
+    )
+    .await
+    .map_err(|_| {
+        ToolError::Timeout("Git remote ref query timed out; check SSH connectivity before retrying")
+    })?
+}
+
+async fn read_remote_oid(repo: &Repo, url: &str, reference: &str) -> Result<Option<String>> {
     let mut cmd = git(repo);
     cmd.env("GIT_SSH_COMMAND", SSH)
         .env("GIT_SSH_VARIANT", "ssh")
@@ -623,11 +656,10 @@ pub async fn worktree_add(scope: &Scope, input: WorktreeAdd) -> Result<Value> {
     }
     let mut cmd = repo.command(&["worktree", "add"]);
     worktree_branch(&repo, &mut cmd, input.new_branch.as_deref()).await?;
-    run(cmd
-        .arg("--")
-        .arg(&path)
-        .arg(&input.commit)
-        .stdout(Stdio::null()))
+    run(
+        cmd.arg("--").arg(&path).arg(&input.commit).stdout(Stdio::null()),
+        "Git worktree creation timed out; inspect repo_worktrees, the destination and branch state before retrying",
+    )
     .await?;
     Ok(
         json!({"path":path,"head":input.commit,"branch":input.new_branch,"detached":input.new_branch.is_none()}),
@@ -650,21 +682,24 @@ async fn worktree_branch(repo: &Repo, cmd: &mut Command, branch: Option<&str>) -
 
 async fn push_ref(repo: &Repo, input: &Push) -> Result<()> {
     let spec = format!("{}:refs/heads/{}", input.commit, input.branch);
-    run(git(repo)
-        .env("GIT_SSH_COMMAND", SSH)
-        .env("GIT_SSH_VARIANT", "ssh")
-        .args([
-            "-c",
-            "remote.origin.mirror=false",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.ssh.allow=always",
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            "origin",
-            &spec,
-        ]))
+    run(
+        git(repo)
+            .env("GIT_SSH_COMMAND", SSH)
+            .env("GIT_SSH_VARIANT", "ssh")
+            .args([
+                "-c",
+                "remote.origin.mirror=false",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.ssh.allow=always",
+                "push",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "origin",
+                &spec,
+            ]),
+        "Git push timed out; query the remote branch with git_ls_remote before retrying",
+    )
     .await
 }

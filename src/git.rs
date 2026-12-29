@@ -4,6 +4,7 @@ mod diff_formats;
 pub mod history;
 pub mod pre_push;
 pub mod snapshot;
+pub mod untracked;
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -52,6 +53,10 @@ enum Mode {
     Unstaged,
     Staged,
     Base,
+    #[schemars(skip)]
+    Worktree,
+    #[schemars(skip)]
+    Untracked,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -72,7 +77,7 @@ enum Format {
     "else" = {"properties":{"base":{"type":"null"}}},
     "allOf" = [
         {"if":{"required":["paginate"],"properties":{"paginate":{"const":true}}},
-         "then":{"required":["format"],"properties":{"format":{"const":"patch"},"offset_bytes":{"type":"null"}}}},
+         "then":{"required":["format"],"properties":{"format":{"enum":["patch","manifest"]},"offset_bytes":{"type":"null"}}}},
         {"if":{"required":["cursor"],"properties":{"cursor":{"type":"string"}}},
          "then":{"properties":{"mode":{"type":"null"},"base":{"type":"null"},"format":{"type":"null"},"paths":{"type":"null"},"since_snapshot":{"type":"null"},"paginate":{"type":"null"},"offset_bytes":{"type":"null"}}}}
     ]
@@ -86,9 +91,9 @@ pub struct Diff {
     paths: Option<Vec<PathBuf>>,
     /// Filter to changed paths using a full snapshot; if its process-local manifest is unavailable, review without this filter and capture a fresh baseline.
     since_snapshot: Option<String>,
-    /// Cache a patch for snapshot-bound pagination. Requires format patch and no offset_bytes.
+    /// Cache a patch or manifest for snapshot-bound pagination. Omit offset_bytes.
     paginate: Option<bool>,
-    /// Continue a cached patch using only directory, cursor and optional max_bytes.
+    /// Continue a cached diff using only directory, cursor and optional max_bytes.
     cursor: Option<String>,
     /// Output limit in bytes, from 1 to 65536 (default 16384).
     #[schemars(range(min = 1, max = 65536))]
@@ -117,7 +122,7 @@ pub struct Check {
 }
 
 pub async fn check(roots: &[PathBuf], input: Check) -> Result<Value> {
-    let limit = output_limit(input.max_bytes, &input.paths, false)?;
+    let limit = output_limit(input.max_bytes, &input.paths, "; narrow paths")?;
     let repo = Repo::open(roots, &input.directory).await?;
     let mut args = FLAGS.to_vec();
     if matches!(input.mode, CheckMode::Staged) {
@@ -236,7 +241,7 @@ impl Repo {
             Ok((bytes, false))
         })
         .await
-        .map_err(|_| ToolError::Timeout("Git timed out"))?
+        .map_err(|_| read_timeout(args))?
     }
 
     async fn page(
@@ -254,7 +259,7 @@ impl Repo {
             finish_page(&mut child, args, bytes, limit).await
         })
         .await
-        .map_err(|_| ToolError::Timeout("Git timed out"))?
+        .map_err(|_| read_timeout(args))?
     }
 
     async fn read(&self, args: &[&str]) -> Result<String> {
@@ -379,6 +384,45 @@ const FLAGS: &[&str] = &[
     "--no-renames",
 ];
 
+fn read_timeout(args: &[&str]) -> ToolError {
+    const OPERATIONS: &[(&[&str], &str)] = &[
+        (&["diff"], "Git diff timed out; narrow paths and retry"),
+        (
+            &["ls-files"],
+            "Git file inventory timed out; narrow paths where supported and retry",
+        ),
+        (
+            &["status"],
+            "Git status timed out; use a scoped snapshot or retry the inspection",
+        ),
+        (
+            &["rev-parse"],
+            "Git checkout or revision lookup timed out; check repository responsiveness before retrying",
+        ),
+        (
+            &["log", "show", "blame"],
+            "Git history read timed out; narrow the revision or line range and retry",
+        ),
+        (
+            &["config", "remote"],
+            "Git configuration read timed out; check repository responsiveness before retrying",
+        ),
+        (
+            &["worktree"],
+            "Git worktree listing timed out; check worktree availability before retrying",
+        ),
+    ];
+    let command = args.first().copied().unwrap_or_default();
+    let message = OPERATIONS
+        .iter()
+        .find(|(commands, _)| commands.contains(&command))
+        .map_or(
+            "Git metadata read timed out; check repository responsiveness before retrying",
+            |(_, message)| message,
+        );
+    ToolError::Timeout(message)
+}
+
 fn validate_diff(d: &Diff) -> Result<usize> {
     let format = d.format.unwrap_or_default();
     if d.cursor.is_some() {
@@ -386,16 +430,23 @@ fn validate_diff(d: &Diff) -> Result<usize> {
     }
     validate_comparison(&d.mode.unwrap_or_default(), d.base.as_deref())?;
     validate_offset(d.offset_bytes, format)?;
-    if d.paginate == Some(true) && (d.offset_bytes.is_some() || !matches!(format, Format::Patch)) {
-        return Err(ToolError::InvalidParams(
-            "paginate requires format patch and no offset_bytes; omit paginate for other formats",
-        ));
-    }
+    validate_pagination(d, format)?;
     output_limit(
         d.max_bytes,
         d.paths.as_deref().unwrap_or_default(),
-        matches!(format, Format::Patch),
+        diff_limit_advice(format),
     )
+}
+
+fn validate_pagination(d: &Diff, format: Format) -> Result<()> {
+    if d.paginate == Some(true)
+        && (d.offset_bytes.is_some() || !matches!(format, Format::Patch | Format::Manifest))
+    {
+        return Err(ToolError::InvalidParams(
+            "paginate requires format patch or manifest and no offset_bytes",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_offset(offset: Option<usize>, format: Format) -> Result<()> {
@@ -410,16 +461,23 @@ fn validate_offset(offset: Option<usize>, format: Format) -> Result<()> {
     Ok(())
 }
 
-fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf], patch: bool) -> Result<usize> {
+fn diff_limit_advice(format: Format) -> &'static str {
+    match format {
+        Format::Patch => {
+            "; narrow paths, use paginate with format patch and follow next_cursor, or use next_offset as offset_bytes"
+        }
+        Format::Manifest => {
+            "; narrow paths or use paginate with format manifest and follow next_cursor"
+        }
+        _ => "; narrow paths",
+    }
+}
+
+fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf], advice: &str) -> Result<usize> {
     let limit = max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
-        let pagination = if patch {
-            "; use paginate with format patch and follow next_cursor, or use next_offset as offset_bytes"
-        } else {
-            ""
-        };
         return Err(ToolError::InvalidLimit(format!(
-            "max_bytes {limit} must be 1..65536; narrow paths{pagination}"
+            "max_bytes {limit} must be 1..65536{advice}"
         )));
     }
     validate_paths(paths)?;
@@ -524,6 +582,12 @@ async fn comparison(repo: &Repo, mode: Mode, base: Option<String>) -> Result<Opt
 
 fn validate_comparison(mode: &Mode, base: Option<&str>) -> Result<()> {
     match (mode, base) {
+        (Mode::Worktree, _) => Err(ToolError::InvalidParams(
+            "mode 'worktree' is unsupported; use 'unstaged' for index-to-worktree tracked changes, 'staged' for indexed changes, or 'base' with a ref; use repo_untracked for untracked paths",
+        )),
+        (Mode::Untracked, _) => Err(ToolError::InvalidParams(
+            "mode 'untracked' is unsupported; use repo_untracked for untracked paths; tracked diff modes are 'unstaged', 'staged' and 'base'",
+        )),
         (Mode::Base, None | Some("")) => Err(ToolError::InvalidParams(
             "mode 'base' requires a non-empty base ref or commit ID",
         )),

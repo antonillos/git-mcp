@@ -220,7 +220,12 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
+    let untracked = tools
+        .iter()
+        .find(|t| t["name"] == "repo_untracked")
+        .unwrap();
+    assert_eq!(untracked["annotations"]["readOnlyHint"], true);
     for name in ["git_ls_remote", "git_worktree_add"] {
         assert!(!tools.iter().any(|tool| tool["name"] == name));
     }
@@ -231,8 +236,8 @@ fn inspect_and_compare() {
     assert_eq!(schema["properties"]["max_bytes"]["maximum"], 65536);
     assert_eq!(schema["properties"]["max_bytes"]["minimum"], 1);
     assert_eq!(
-        schema["allOf"][0]["then"]["properties"]["format"]["const"],
-        "patch"
+        schema["allOf"][0]["then"]["properties"]["format"]["enum"],
+        json!(["patch", "manifest"])
     );
     assert_eq!(
         schema["allOf"][1]["then"]["properties"]["paths"]["type"],
@@ -649,7 +654,7 @@ fn delivery_scope() {
     let mut c = Client::start(dir, true);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     for name in ["git_ls_remote", "git_worktree_add"] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }

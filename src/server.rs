@@ -290,7 +290,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Compare tracked files only; untracked files are excluded even when the diff is empty. Identify them with repo_snapshot inventory and review their contents using an authorized file reader without staging. Defaults to unstaged stats. Only base mode accepts and requires base. Paths are literal and relative. paginate requires format patch; continue with only directory, cursor and optional max_bytes (1..65536).",
+        description = "Compare tracked files only. Use repo_untracked to list untracked paths without staging. Defaults to unstaged stats. Only base mode accepts and requires base. Paths are literal and relative. Paginate patch or manifest; continue with only directory, cursor and optional max_bytes (1..65536).",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -307,6 +307,29 @@ impl Server {
             ));
         };
         git::diff(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
+    #[tool(
+        description = "List untracked, non-ignored UTF-8 paths without staging. Use next_cursor with the same checkout to get the next page. Changes to path inventory invalidate cursors.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_untracked(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<git::untracked::Request>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "check required fields, types and allowed values",
+            ));
+        };
+        git::untracked::list(&self.roots, input)
             .await
             .map(CallToolResult::structured)
             .unwrap_or_else(failure)

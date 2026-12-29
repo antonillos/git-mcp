@@ -28,7 +28,7 @@ impl Change<'_> {
     }
 }
 
-fn manifest_result(entries: Vec<Value>, bytes: usize, truncated: bool) -> Value {
+pub(super) fn manifest_result(entries: &[Value], bytes: usize, truncated: bool) -> Value {
     json!({
         "columns":["path","status","old_mode","new_mode","old_oid","new_oid"],
         "entries":entries,
@@ -39,7 +39,7 @@ fn manifest_result(entries: Vec<Value>, bytes: usize, truncated: bool) -> Value 
 
 pub(super) fn empty(format: Format) -> Value {
     match format {
-        Format::Manifest => manifest_result(Vec::new(), 0, false),
+        Format::Manifest => manifest_result(&[], 0, false),
         Format::Patch => json!({"output":"","bytes":0,"truncated":false,"next_offset":null}),
         Format::Stat | Format::Hunks => json!({"output":"","bytes":0,"truncated":false}),
     }
@@ -51,6 +51,16 @@ pub(super) async fn manifest(
     paths: &[PathBuf],
     limit: usize,
 ) -> Result<Value> {
+    let (entries, bytes, truncated) = manifest_rows(repo, args, paths, limit).await?;
+    Ok(manifest_result(&entries, bytes, truncated))
+}
+
+pub(super) async fn manifest_rows(
+    repo: &Repo,
+    args: &[&str],
+    paths: &[PathBuf],
+    limit: usize,
+) -> Result<(Vec<Value>, usize, bool)> {
     let (raw, truncated) = repo.run(args, paths, RAW_LIMIT).await?;
     let records = complete_records(&raw);
     tokio::time::timeout(
@@ -58,7 +68,7 @@ pub(super) async fn manifest(
         manifest_entries(repo, records, truncated, limit),
     )
     .await
-    .map_err(|_| ToolError::Timeout("Diff manifest timed out"))?
+    .map_err(|_| ToolError::Timeout("Diff manifest timed out; narrow paths and retry repo_diff"))?
 }
 
 fn complete_records(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -73,24 +83,24 @@ async fn manifest_entries<'a>(
     mut records: impl Iterator<Item = &'a [u8]>,
     truncated: bool,
     limit: usize,
-) -> Result<Value> {
+) -> Result<(Vec<Value>, usize, bool)> {
     let mut entries = Vec::new();
     let mut bytes = 0;
     while let Some(header) = records.next() {
         let Some(path) = records.next() else {
-            return Ok(manifest_result(entries, bytes, true));
+            return Ok((entries, bytes, true));
         };
         let mut change = parse_entry(header, path)?;
         complete_oid(repo, &mut change).await?;
         let row = change.row();
         let size = row.to_string().len() + usize::from(!entries.is_empty());
         if bytes + size > limit {
-            return Ok(manifest_result(entries, bytes, true));
+            return Ok((entries, bytes, true));
         }
         bytes += size;
         entries.push(row);
     }
-    Ok(manifest_result(entries, bytes, truncated))
+    Ok((entries, bytes, truncated))
 }
 
 fn parse_entry<'a>(header: &'a [u8], path: &'a [u8]) -> Result<Change<'a>> {

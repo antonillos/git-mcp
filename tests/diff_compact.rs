@@ -55,8 +55,12 @@ struct Client {
 
 impl Client {
     fn new(root: &Path) -> Self {
+        Self::with_path(root, fixture_path())
+    }
+
+    fn with_path(root: &Path, path: std::ffi::OsString) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_git-mcp"))
-            .env("PATH", fixture_path())
+            .env("PATH", path)
             .args(["--root", root.to_str().unwrap()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -278,7 +282,7 @@ fn large_patch_pages_and_untracked_inventory_preserve_index() {
         )["bytes"],
         0
     );
-    for format in ["stat", "manifest", "hunks"] {
+    for format in ["stat", "hunks"] {
         client.reject(
             json!({"directory":dir,"format":format,"paginate":true}),
             "format patch",
@@ -305,6 +309,186 @@ fn large_patch_pages_and_untracked_inventory_preserve_index() {
     total += page["bytes"].as_u64().unwrap();
     assert!(total > 65536);
     assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn manifest_cursor_pages_full_rows_and_checks_source() {
+    let fixture = fixture();
+    let main = fixture.path();
+    let linked = main.join("linked");
+    let dir = linked.as_path();
+    git(
+        main,
+        &["worktree", "add", "--detach", dir.to_str().unwrap()],
+    );
+    fs::write(dir.join("with space"), "change one").unwrap();
+    fs::write(dir.join("other"), "change two").unwrap();
+    let index_path = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    let index = fs::read(&index_path).unwrap();
+    let mut client = Client::new(main);
+    let whole = client.ok("repo_diff", json!({"directory":dir,"format":"manifest"}));
+    let first = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"manifest","paginate":true,"max_bytes":125}),
+    );
+    let cursor = &first["next_cursor"];
+    assert_eq!(first["entries"], json!([whole["entries"][0]]));
+    assert_eq!(first["columns"], whole["columns"]);
+    assert_eq!(first["truncated"], true);
+    assert!(first["bytes"].as_u64().unwrap() <= 125);
+    client.reject(
+        json!({"directory":dir,"cursor":cursor,"max_bytes":1}),
+        "complete manifest row",
+    );
+    client.reject(
+        json!({"directory":dir,"cursor":cursor,"format":"patch"}),
+        "Use only directory",
+    );
+    client.reject(
+        json!({"directory":dir,"cursor":cursor,"max_bytes":65537}),
+        "use the same cursor",
+    );
+    client.reject(
+        json!({"directory":dir,"format":"manifest","max_bytes":65537}),
+        "paginate with format manifest",
+    );
+    client.reject(json!({"directory":main,"cursor":cursor}), "stale");
+    let second = client.ok("repo_diff", json!({"directory":dir,"cursor":cursor}));
+    assert_eq!(second["entries"], json!([whole["entries"][1]]));
+    assert_eq!(second["next_cursor"], Value::Null);
+    fs::write(dir.join("other"), "other edit").unwrap();
+    client.reject(json!({"directory":dir,"cursor":cursor}), "stale");
+    assert_eq!(fs::read(index_path).unwrap(), index);
+}
+
+#[cfg(unix)]
+#[test]
+fn patch_timeout_identifies_diff_and_suggests_narrowing_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture();
+    let dir = fixture.path();
+    let bin = tempfile::tempdir().unwrap();
+    let shim = bin.path().join("git");
+    fs::write(
+        &shim,
+        "#!/bin/sh\ncase \" $* \" in *\" diff \"*) exec sleep 30;; esac\nexec /usr/bin/git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&fixture_path())),
+    )
+    .unwrap();
+    let mut client = Client::with_path(dir, path);
+    let result = client.call(
+        "repo_diff",
+        json!({"directory":dir,"format":"patch","paths":["with space"]}),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["error"],
+        json!({"code":"timeout","message":"Git diff timed out; narrow paths and retry"}),
+    );
+}
+
+#[test]
+fn invalid_diff_modes_name_supported_comparisons_and_inventory() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let mut client = Client::new(dir);
+    for mode in ["worktree", "untracked"] {
+        let reply = client.call("repo_diff", json!({"directory":dir,"mode":mode}));
+        assert_eq!(reply["isError"], true);
+        let error = &reply["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_params");
+        let message = error["message"].as_str().unwrap();
+        for word in [mode, "unstaged", "staged", "base", "repo_untracked"] {
+            assert!(message.contains(word), "{message}");
+        }
+    }
+}
+
+#[test]
+fn untracked_inventory_pages_paths_in_a_linked_worktree() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let linked = dir.join("linked");
+    git(
+        dir,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    fs::write(linked.join(".gitignore"), "ignored*\n").unwrap();
+    git(&linked, &["add", "--", ".gitignore"]);
+    fs::write(linked.join("ignored.log"), "skip").unwrap();
+    fs::write(linked.join("other"), "tracked edit").unwrap();
+    for number in 0..70 {
+        fs::write(linked.join(format!("untracked-{number:02}")), "content").unwrap();
+    }
+    let linked_index = git(
+        &linked,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    let index = fs::read(&linked_index).unwrap();
+    let mut client = Client::new(dir);
+
+    let first = client.ok("repo_untracked", json!({"directory":linked,"max_bytes":33}));
+    assert_eq!(first["total"], 70);
+    assert_eq!(first["paths"], json!(["untracked-00", "untracked-01"]));
+    assert_eq!(first["bytes"], 29);
+    let cursor = &first["next_cursor"];
+    let rejected = client.call("repo_untracked", json!({"directory":dir,"cursor":cursor}));
+    assert_eq!(rejected["isError"], true);
+    let tiny = client.call(
+        "repo_untracked",
+        json!({"directory":linked,"cursor":cursor,"max_bytes":1}),
+    );
+    assert_eq!(tiny["isError"], true);
+    let oversize = client.call(
+        "repo_untracked",
+        json!({"directory":linked,"cursor":cursor,"max_bytes":65537}),
+    );
+    assert_eq!(oversize["isError"], true);
+    assert!(
+        oversize["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("next_cursor")
+    );
+
+    // Bytes in untracked files do not affect a cursor over path names.
+    fs::write(linked.join("untracked-00"), "new content").unwrap();
+    let middle = client.ok(
+        "repo_untracked",
+        json!({"directory":linked,"cursor":cursor}),
+    );
+    assert_eq!(middle["paths"].as_array().unwrap().len(), 64);
+    assert_eq!(middle["paths"][0], "untracked-02");
+    let last = client.ok(
+        "repo_untracked",
+        json!({"directory":linked,"cursor":middle["next_cursor"]}),
+    );
+    assert_eq!(
+        last["paths"],
+        json!([
+            "untracked-66",
+            "untracked-67",
+            "untracked-68",
+            "untracked-69"
+        ])
+    );
+    assert_eq!(last["next_cursor"], Value::Null);
+
+    fs::remove_file(linked.join("untracked-00")).unwrap();
+    let stale = client.call(
+        "repo_untracked",
+        json!({"directory":linked,"cursor":cursor}),
+    );
+    assert_eq!(stale["isError"], true);
+    assert_eq!(fs::read(linked_index).unwrap(), index);
 }
 
 #[test]

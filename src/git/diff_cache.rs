@@ -1,6 +1,6 @@
 use super::{
-    Diff, Format, Mode, Repo, Result, ToolError, comparison, diff_args, diff_paths, output_limit,
-    snapshot,
+    Diff, Format, Mode, Repo, Result, ToolError, comparison, diff_args, diff_formats, diff_paths,
+    output_limit, snapshot,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const PATCH_LIMIT: usize = 4 * 1024 * 1024;
+const CONTENT_LIMIT: usize = 4 * 1024 * 1024;
 const CACHE_LIMIT: usize = 8;
 const TTL: Duration = Duration::from_secs(120);
 static CACHE: Mutex<VecDeque<Arc<Entry>>> = Mutex::new(VecDeque::new());
@@ -31,7 +31,12 @@ struct Entry {
     state: Source,
     mode: Mode,
     base: Option<String>,
-    patch: String,
+    content: Content,
+}
+
+enum Content {
+    Patch(String),
+    Manifest(Vec<Value>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -61,7 +66,7 @@ async fn read_config(repo: &Repo) -> Result<[u8; 32]> {
         .run(
             &["config", "--null", "--list", "--includes"],
             &[],
-            PATCH_LIMIT,
+            CONTENT_LIMIT,
         )
         .await?;
     if truncated {
@@ -87,12 +92,16 @@ pub(super) fn validate_continuation(d: &Diff) -> Result<usize> {
             "Use only directory, cursor and optional max_bytes to continue a cursor",
         ));
     }
-    output_limit(d.max_bytes, &[], true)
+    output_limit(
+        d.max_bytes,
+        &[],
+        "; use the same cursor with a supported max_bytes",
+    )
 }
 
 pub(super) async fn start(repo: &Repo, d: Diff, limit: usize) -> Result<Value> {
     let _permit = GENERATION.try_acquire().map_err(|_| {
-        ToolError::InvalidParams("Too many concurrent cached patches; retry shortly")
+        ToolError::InvalidParams("Too many concurrent paginated diffs; retry shortly")
     })?;
     Entry::capture(repo, d).await?.first_page(limit)
 }
@@ -101,12 +110,18 @@ async fn generate(
     repo: &Repo,
     target: Option<&str>,
     paths: Option<Vec<PathBuf>>,
-) -> Result<String> {
+    format: Format,
+) -> Result<Content> {
+    if matches!(format, Format::Manifest) {
+        return Ok(Content::Manifest(
+            generate_manifest(repo, target, paths).await?,
+        ));
+    }
     let Some(paths) = paths else {
-        return Ok(String::new());
+        return Ok(Content::Patch(String::new()));
     };
     let (bytes, truncated) = repo
-        .run(&diff_args(target, Format::Patch), &paths, PATCH_LIMIT)
+        .run(&diff_args(target, Format::Patch), &paths, CONTENT_LIMIT)
         .await?;
     if truncated {
         return Err(ToolError::InvalidParams(
@@ -114,7 +129,27 @@ async fn generate(
         ));
     }
     String::from_utf8(bytes)
+        .map(Content::Patch)
         .map_err(|_| ToolError::InvalidParams("Diff contains non-UTF-8 bytes; narrow paths"))
+}
+
+async fn generate_manifest(
+    repo: &Repo,
+    target: Option<&str>,
+    paths: Option<Vec<PathBuf>>,
+) -> Result<Vec<Value>> {
+    let Some(paths) = paths else {
+        return Ok(Vec::new());
+    };
+    let args = diff_args(target, Format::Manifest);
+    let (rows, _, truncated) =
+        diff_formats::manifest_rows(repo, &args, &paths, CONTENT_LIMIT).await?;
+    if truncated {
+        return Err(ToolError::InvalidParams(
+            "Manifest exceeds cursor cache limit (4 MiB); narrow paths",
+        ));
+    }
+    Ok(rows)
 }
 
 fn stale() -> ToolError {
@@ -127,7 +162,12 @@ async fn require_current(
     base: Option<String>,
     expected: &Source,
 ) -> Result<()> {
-    let actual = Source::read(repo, mode, base).await.map_err(|_| stale())?;
+    let actual = Source::read(repo, mode, base).await.map_err(|error| {
+        if matches!(error, ToolError::Timeout(_)) {
+            return error;
+        }
+        stale()
+    })?;
     if actual != *expected {
         return Err(stale());
     }
@@ -160,7 +200,13 @@ impl Entry {
         let mode = d.mode.unwrap_or_default();
         let state = Source::read(repo, mode, d.base.clone()).await?;
         let paths = diff_paths(repo, d.paths, d.since_snapshot).await?;
-        let patch = generate(repo, state.target.as_deref(), paths).await?;
+        let content = generate(
+            repo,
+            state.target.as_deref(),
+            paths,
+            d.format.unwrap_or_default(),
+        )
+        .await?;
         require_current(repo, mode, d.base.clone(), &state).await?;
         Ok(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -169,7 +215,7 @@ impl Entry {
             state,
             mode,
             base: d.base,
-            patch,
+            content,
         })
     }
 
@@ -182,13 +228,50 @@ impl Entry {
     }
 
     fn page(&self, offset: usize, limit: usize) -> Result<(Value, bool)> {
-        let rest = self.patch.get(offset..).ok_or_else(stale)?;
-        let mut size = rest.len().min(limit);
-        while !rest.is_char_boundary(size) {
-            size -= 1;
+        match &self.content {
+            Content::Manifest(rows) => manifest_page(self.id, rows, offset, limit),
+            Content::Patch(patch) => patch_page(self.id, patch, offset, limit),
         }
-        page_result(self.id, rest, offset, size)
     }
+}
+
+fn patch_page(id: u64, patch: &str, offset: usize, limit: usize) -> Result<(Value, bool)> {
+    let rest = patch.get(offset..).ok_or_else(stale)?;
+    let mut size = rest.len().min(limit);
+    while !rest.is_char_boundary(size) {
+        size -= 1;
+    }
+    page_result(id, rest, offset, size)
+}
+
+fn manifest_page(id: u64, rows: &[Value], offset: usize, limit: usize) -> Result<(Value, bool)> {
+    let remaining = rows.get(offset..).ok_or_else(stale)?;
+    let mut bytes = 0;
+    let count = remaining
+        .iter()
+        .enumerate()
+        .take_while(|(index, row)| {
+            let size = row.to_string().len() + usize::from(*index != 0);
+            if bytes + size > limit {
+                return false;
+            }
+            bytes += size;
+            true
+        })
+        .count();
+    let truncated = count < remaining.len();
+    if count == 0 && truncated {
+        return Err(ToolError::InvalidParams(
+            "max_bytes is too small for a complete manifest row; increase it",
+        ));
+    }
+    let mut result = diff_formats::manifest_result(&remaining[..count], bytes, truncated);
+    result["next_cursor"] = json!(next_cursor(id, offset + count, truncated));
+    Ok((result, truncated))
+}
+
+fn next_cursor(id: u64, position: usize, truncated: bool) -> Option<String> {
+    truncated.then(|| format!("{}:{id}:{position}", *PROCESS_NONCE))
 }
 
 fn page_result(id: u64, rest: &str, offset: usize, size: usize) -> Result<(Value, bool)> {
@@ -198,7 +281,7 @@ fn page_result(id: u64, rest: &str, offset: usize, size: usize) -> Result<(Value
             "max_bytes is too small for a UTF-8 character",
         ));
     }
-    let next = truncated.then(|| format!("{}:{id}:{}", *PROCESS_NONCE, offset + size));
+    let next = next_cursor(id, offset + size, truncated);
     Ok((
         json!({"output":&rest[..size],"bytes":size,"truncated":truncated,"next_cursor":next}),
         truncated,

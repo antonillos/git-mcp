@@ -7,7 +7,7 @@ use std::ffi::OsString;
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_MCP_BUILD_DATE"), ")"),
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true,
     disable_help_subcommand = true

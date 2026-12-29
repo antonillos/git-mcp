@@ -325,7 +325,7 @@ struct Metadata {
 async fn optional_metadata(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(15), collect_optional(repo, args))
         .await
-        .map_err(|_| ToolError::Timeout("Snapshot metadata timed out"))?
+        .map_err(|_| ToolError::Timeout("Git snapshot metadata timed out; narrow snapshot paths or check repository responsiveness before retrying"))?
 }
 
 async fn collect_optional(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {

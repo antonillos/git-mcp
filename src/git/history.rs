@@ -77,7 +77,7 @@ fn response(mut bytes: Vec<u8>, truncated: bool) -> Result<Value> {
 
 pub async fn log(roots: &[PathBuf], input: Log) -> Result<Value> {
     let paths = path_list(input.path)?;
-    let max = output_limit(input.max_bytes, &paths, false)?;
+    let max = output_limit(input.max_bytes, &paths, "; narrow paths")?;
     let limit = input.limit.unwrap_or(20);
     if !(1..=100).contains(&limit) {
         return Err(ToolError::InvalidParams("limit must be 1..100"));
@@ -102,7 +102,11 @@ pub async fn log(roots: &[PathBuf], input: Log) -> Result<Value> {
 
 pub async fn show(roots: &[PathBuf], input: Show) -> Result<Value> {
     let paths = path_list(input.path.clone())?;
-    let max = output_limit(input.max_bytes, &paths, true)?;
+    let max = output_limit(
+        input.max_bytes,
+        &paths,
+        "; narrow paths or use next_offset as offset_bytes",
+    )?;
     let repo = Repo::open(roots, &input.directory).await?;
     let oid = repo.resolve(&input.revision).await?;
     if let Some(path) = paths.first() {
@@ -185,7 +189,7 @@ fn select_lines(bytes: &[u8], start: usize, end: usize, max: usize) -> Result<Va
 
 pub async fn blame(roots: &[PathBuf], input: Blame) -> Result<Value> {
     let paths = path_list(Some(input.path))?;
-    let max = output_limit(input.max_bytes, &paths, false)?;
+    let max = output_limit(input.max_bytes, &paths, "; narrow paths")?;
     let (start, end) = range(input.start_line, input.end_line)?;
     let repo = Repo::open(roots, &input.directory).await?;
     let oid = repo
@@ -229,7 +233,7 @@ async fn blame_range(
 }
 
 pub async fn worktrees(roots: &[PathBuf], input: Worktrees) -> Result<Value> {
-    let max = output_limit(input.max_bytes, &[], false)?;
+    let max = output_limit(input.max_bytes, &[], "")?;
     let repo = Repo::open(roots, &input.directory).await?;
     let raw = repo
         .read(&["worktree", "list", "--porcelain", "-z"])
