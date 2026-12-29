@@ -228,6 +228,22 @@ fn inspect_and_compare() {
     assert_eq!(schema["if"]["properties"]["mode"]["const"], "base");
     assert_eq!(schema["then"]["required"], json!(["base"]));
     assert_eq!(schema["else"]["properties"]["base"]["type"], "null");
+    assert_eq!(schema["properties"]["max_bytes"]["maximum"], 65536);
+    assert_eq!(schema["properties"]["max_bytes"]["minimum"], 1);
+    assert_eq!(
+        schema["allOf"][0]["then"]["properties"]["format"]["const"],
+        "patch"
+    );
+    assert_eq!(
+        schema["allOf"][1]["then"]["properties"]["paths"]["type"],
+        "null"
+    );
+    assert!(
+        tools.iter().find(|t| t["name"] == "repo_diff").unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .contains("untracked")
+    );
     let plan = c.ok("repo_root_plan", json!({"directory":dir.parent().unwrap()}));
     assert_eq!(plan["status"], "approval_required");
     c.reject("repo_inspect", json!({"directory":dir.parent().unwrap()}));

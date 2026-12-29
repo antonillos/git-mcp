@@ -232,6 +232,82 @@ fn scoped_snapshot_cannot_filter_a_full_incremental_diff() {
 }
 
 #[test]
+fn missing_manifest_recovers_without_claiming_old_changes() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let mut first = Client::new(dir);
+    let token =
+        first.ok("repo_snapshot", json!({"directory":dir,"token_only":true}))["snapshot"].clone();
+    let mut second = Client::new(dir);
+    assert_eq!(
+        second.ok("repo_diff", json!({"directory":dir,"since_snapshot":token}))["bytes"],
+        0
+    );
+    fs::write(dir.join("other"), "new change\n").unwrap();
+    second.reject(
+        json!({"directory":dir,"since_snapshot":token}),
+        "omit since_snapshot",
+    );
+    assert!(
+        second.ok("repo_diff", json!({"directory":dir,"format":"patch"}))["bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn large_patch_pages_and_untracked_inventory_preserve_index() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(dir.join("with space"), "large change\n".repeat(9000)).unwrap();
+    fs::write(dir.join("untracked"), "new file\n").unwrap();
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let mut client = Client::new(dir);
+    let snapshot = client.ok("repo_snapshot", json!({"directory":dir}));
+    assert!(
+        snapshot["changed_paths"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("untracked"))
+    );
+    assert_eq!(
+        client.ok(
+            "repo_diff",
+            json!({"directory":dir,"paths":["untracked"],"format":"patch"})
+        )["bytes"],
+        0
+    );
+    for format in ["stat", "manifest", "hunks"] {
+        client.reject(
+            json!({"directory":dir,"format":format,"paginate":true}),
+            "format patch",
+        );
+    }
+    for limit in [100000, 131072, 200000] {
+        client.reject(
+            json!({"directory":dir,"format":"patch","max_bytes":limit}),
+            "1..65536",
+        );
+    }
+    let mut page = client.ok(
+        "repo_diff",
+        json!({"directory":dir,"format":"patch","paginate":true,"max_bytes":65536}),
+    );
+    let mut total = 0;
+    while page["next_cursor"].is_string() {
+        total += page["bytes"].as_u64().unwrap();
+        page = client.ok(
+            "repo_diff",
+            json!({"directory":dir,"cursor":page["next_cursor"],"max_bytes":65536}),
+        );
+    }
+    total += page["bytes"].as_u64().unwrap();
+    assert!(total > 65536);
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+}
+
+#[test]
 fn cursor_rejects_changes_outside_the_displayed_diff() {
     let fixture = fixture();
     let dir = fixture.path();

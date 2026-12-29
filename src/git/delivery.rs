@@ -38,7 +38,7 @@ pub struct Stage {
 pub struct Commit {
     directory: PathBuf,
     message: String,
-    /// Require this checkout snapshot immediately before signing.
+    /// After staging and comparing the complete staged manifest to reviewed evidence, capture a NEW repo_snapshot with scope all and no paths; pass its token immediately before signing. Scoped review snapshots cannot be used.
     expected_snapshot: Option<String>,
 }
 

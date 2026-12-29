@@ -69,7 +69,13 @@ enum Format {
 #[schemars(extend(
     "if" = {"required":["mode"],"properties":{"mode":{"const":"base"}}},
     "then" = {"required":["base"],"properties":{"base":{"type":"string","minLength":1}}},
-    "else" = {"properties":{"base":{"type":"null"}}}
+    "else" = {"properties":{"base":{"type":"null"}}},
+    "allOf" = [
+        {"if":{"required":["paginate"],"properties":{"paginate":{"const":true}}},
+         "then":{"required":["format"],"properties":{"format":{"const":"patch"},"offset_bytes":{"type":"null"}}}},
+        {"if":{"required":["cursor"],"properties":{"cursor":{"type":"string"}}},
+         "then":{"properties":{"mode":{"type":"null"},"base":{"type":"null"},"format":{"type":"null"},"paths":{"type":"null"},"since_snapshot":{"type":"null"},"paginate":{"type":"null"},"offset_bytes":{"type":"null"}}}}
+    ]
 ))]
 pub struct Diff {
     directory: PathBuf,
@@ -78,12 +84,14 @@ pub struct Diff {
     base: Option<String>,
     format: Option<Format>,
     paths: Option<Vec<PathBuf>>,
-    /// Limit output to paths whose checkout state changed since this snapshot token.
+    /// Filter to changed paths using a full snapshot; if its process-local manifest is unavailable, review without this filter and capture a fresh baseline.
     since_snapshot: Option<String>,
-    /// Cache a patch for snapshot-bound pagination. Omit for legacy byte offsets.
+    /// Cache a patch for snapshot-bound pagination. Requires format patch and no offset_bytes.
     paginate: Option<bool>,
     /// Continue a cached patch using only directory, cursor and optional max_bytes.
     cursor: Option<String>,
+    /// Output limit in bytes, from 1 to 65536 (default 16384).
+    #[schemars(range(min = 1, max = 65536))]
     max_bytes: Option<usize>,
     /// Byte offset returned as next_offset by a previous patch response; non-UTF-8 patches are rejected.
     offset_bytes: Option<usize>,
@@ -380,7 +388,7 @@ fn validate_diff(d: &Diff) -> Result<usize> {
     validate_offset(d.offset_bytes, format)?;
     if d.paginate == Some(true) && (d.offset_bytes.is_some() || !matches!(format, Format::Patch)) {
         return Err(ToolError::InvalidParams(
-            "paginate requires patch format without offset_bytes",
+            "paginate requires format patch and no offset_bytes; omit paginate for other formats",
         ));
     }
     output_limit(
@@ -406,7 +414,7 @@ fn output_limit(max_bytes: Option<usize>, paths: &[PathBuf], patch: bool) -> Res
     let limit = max_bytes.unwrap_or(16384);
     if !(1..=LIMIT).contains(&limit) {
         let pagination = if patch {
-            "; use next_offset as offset_bytes for patch pagination"
+            "; use paginate with format patch and follow next_cursor, or use next_offset as offset_bytes"
         } else {
             ""
         };

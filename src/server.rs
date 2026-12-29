@@ -70,7 +70,7 @@ fn failure(error: git::ToolError) -> CallToolResult {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Capture a deterministic fingerprint of HEAD, the index and working files.",
+        description = "Capture a deterministic fingerprint of HEAD, the index and working files. Scoped snapshots are review-only. For git_commit expected_snapshot capture a new scope all snapshot with no paths after staging and comparing the staged manifest. Tokens validate across processes; advisory manifests are process-local.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -290,7 +290,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Compare tracked files. Defaults to unstaged stats. Only mode 'base' accepts base and requires a ref or commit ID. Omit base for staged and unstaged. Paths are literal and relative.",
+        description = "Compare tracked files only; untracked files are excluded even when the diff is empty. Identify them with repo_snapshot inventory and review their contents using an authorized file reader without staging. Defaults to unstaged stats. Only base mode accepts and requires base. Paths are literal and relative. paginate requires format patch; continue with only directory, cursor and optional max_bytes (1..65536).",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -427,7 +427,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Create a signed commit from the staged changes and verify it.",
+        description = "Create a signed commit from the staged changes and verify it. For expected_snapshot, after staging and comparing the complete staged manifest to reviewed evidence, capture a new repo_snapshot with scope all and no paths. Scoped review snapshots cannot be used.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

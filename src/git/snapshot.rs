@@ -177,9 +177,14 @@ async fn matching(repo: &Repo, token: &str) -> Result<bool> {
 }
 
 pub(super) async fn require(repo: &Repo, token: &str) -> Result<()> {
+    if token.starts_with("v2:") {
+        return Err(ToolError::InvalidParams(
+            "Scoped snapshot is for review only; after staging and comparing the complete staged manifest, capture a new repo_snapshot with scope all and no paths for expected_snapshot",
+        ));
+    }
     if !matching(repo, token).await? {
         return Err(ToolError::InvalidParams(
-            "Checkout snapshot changed; inspect it again",
+            "Checkout snapshot changed; inspect and review affected changes, compare the staged manifest, then capture a new full repo_snapshot with scope all and no paths",
         ));
     }
     Ok(())
@@ -192,7 +197,7 @@ pub(super) async fn changed_since(repo: &Repo, token: &str) -> Result<Vec<PathBu
         return Ok(Vec::new());
     }
     cached_changes(repo, token, &current)?.ok_or(ToolError::InvalidParams(
-        "Snapshot manifest unavailable; refresh with repo_snapshot",
+        "Snapshot manifest unavailable in this process; omit since_snapshot and review the current diff, then capture a new full repo_snapshot as a baseline for future changes",
     ))
 }
 

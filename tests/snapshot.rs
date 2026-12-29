@@ -289,8 +289,30 @@ fn scoped_tokens_are_bound_to_scope_paths_checkout_and_head() {
     assert_eq!(commit["isError"], true, "{commit}");
     let error = &commit["structuredContent"]["error"];
     assert!(
-        error["message"].as_str().unwrap().contains("snapshot"),
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("Scoped snapshot is for review only"),
         "{error}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("scope all and no paths")
+    );
+    let full = client.call("repo_snapshot", json!({"directory":root,"token_only":true}));
+    let full_token = &full["structuredContent"]["snapshot"];
+    fs::write(root.join("other"), "changed after snapshot").unwrap();
+    let drift = client.call(
+        "git_commit",
+        json!({"directory":root,"message":"test: reject drift","expected_snapshot":full_token}),
+    );
+    assert!(
+        drift["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Checkout snapshot changed")
     );
 
     git(&root, &["commit", "--allow-empty", "-m", "advance"]);
