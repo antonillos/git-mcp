@@ -1,0 +1,59 @@
+build.rs
+  s_7bd38fb44e7358::t_3231f98ee62640 1-27
+README.md
+  s_bb8d71f47dd07e::t_4e225071f1c15a 97,144-146
+skills/git-mcp/SKILL.md
+  s_bb8d71f47dd07e::t_4b0e4a41738a1e 14,22
+src/git.rs
+  s_bb8d71f47dd07e::t_3f07aa13f256a8 7,56-59,80,94,96,125,244,262,387-425,433,437,441-451,464-476,480,585-590
+src/git/delivery.rs
+  s_bb8d71f47dd07e::t_3f2a48d7ac19dd 162-165,168,186,220-225,232-238,241-246,252,268-272,295-299,479,527,553,573-583,659-662,685-703
+src/git/diff_cache.rs
+  s_bb8d71f47dd07e::t_b84ae6b7dfe5f0 2-3,19,34-39,69,95-99,104,113-119,121,124,132,136-154,165-170,203-209,218,231-233,238-276,284
+src/git/diff_formats.rs
+  s_d6ff84fcc4ad37::t_f87463c2ca7ac7 31,42,54-63,71,86,91,98,103
+src/git/history.rs
+  s_bb8d71f47dd07e::t_c2fd3dfdbe816e 80,105-109,192,236
+src/git/snapshot.rs
+  s_d6ff84fcc4ad37::t_776a4b1461a05e 328
+src/git/untracked.rs
+  s_bb8d71f47dd07e::t_64bda71e34a3dd 1-99
+src/server.rs
+  s_d6ff84fcc4ad37::t_0f37bbd89f24ec 293,315-337
+tests/diff_compact.rs
+  s_bb8d71f47dd07e::t_5cff080bdde0f6 58-61,63,285,314-493
+tests/stdio.rs
+  s_d6ff84fcc4ad37::t_d21f85708ceaf0 223-228,239-240,657
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "8ee163a680eaa42cf7ac7d234edcce44012e2792",
+  "prompts": {},
+  "sessions": {
+    "s_7bd38fb44e7358": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c326-122f-7183-9b0d-45fd22667de4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    },
+    "s_bb8d71f47dd07e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c32e-683f-7c10-9baa-44dcb0e4fb03",
+        "model": "unknown"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    },
+    "s_d6ff84fcc4ad37": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c32e-67a6-7452-bb04-2ed7970673a5",
+        "model": "unknown"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
