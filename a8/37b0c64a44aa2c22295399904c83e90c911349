@@ -1,0 +1,24 @@
+README.md
+  h_b22ae856ec9caf 215-220,298,320-331
+skills/git-mcp/SKILL.md
+  h_b22ae856ec9caf 79-88
+src/git/delivery.rs
+  h_b22ae856ec9caf 67,69-70,502-503,505-506,511,515-554,563-570,572,578-579,730-731,734
+src/git/pre_push.rs
+  h_b22ae856ec9caf 17,19-20,30-31,39,49-80
+src/server.rs
+  h_b22ae856ec9caf 211,519
+tests/stdio.rs
+  h_b22ae856ec9caf 166-186,1009,1035-1115
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "a837b0c64a44aa2c22295399904c83e90c911349",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
