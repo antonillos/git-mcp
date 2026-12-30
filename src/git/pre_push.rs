@@ -14,8 +14,10 @@ const MAX_BYTES: usize = 512 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     directory: PathBuf,
-    /// Full commit ID to use as the destination snapshot for a new branch.
+    /// Full destination tip for a new branch or a different remote target.
     base_commit: Option<String>,
+    /// Existing remote branch to check when it differs from the local branch.
+    target_branch: Option<String>,
 }
 
 fn unreadable() -> ToolError {
@@ -25,7 +27,8 @@ fn unreadable() -> ToolError {
 pub fn check(roots: &[PathBuf], keys: &[PublicKey], input: Request) -> Result<Value> {
     let repo = open_checkout(roots, &input.directory)?;
     let (branch, head) = current_commit(&repo)?;
-    let (base, source) = base_commit(&repo, &branch, input.base_commit.as_deref())?;
+    let target = input.target_branch.as_deref().unwrap_or(&branch);
+    let (base, source) = destination_base(&repo, &branch, target, input.base_commit.as_deref())?;
     repo.find_commit(base).map_err(|_| unreadable())?;
     let commits = outgoing(&repo, head.id, base, keys)?;
     let tree_sha256 = fingerprint(&head)?;
@@ -33,7 +36,7 @@ pub fn check(roots: &[PathBuf], keys: &[PublicKey], input: Request) -> Result<Va
         .iter()
         .all(|commit| commit["signature"] == "valid_trusted");
 
-    Ok(json!({
+    let mut result = json!({
         "ok": ok,
         "head": head.id.to_string(),
         "branch": branch,
@@ -43,7 +46,38 @@ pub fn check(roots: &[PathBuf], keys: &[PublicKey], input: Request) -> Result<Va
         "tree_sha256": tree_sha256,
         "tree_hash_format": "git-mcp-tree-sha256-v1",
         "commits": commits,
-    }))
+    });
+    if target != branch {
+        result["target_branch"] = json!(target);
+    }
+    Ok(result)
+}
+
+pub(super) fn branch_ref(branch: &str) -> Result<String> {
+    let invalid = || ToolError::InvalidParams("Expected a valid branch name");
+    if branch.starts_with('-') || branch == "HEAD" {
+        return Err(invalid());
+    }
+    let reference = format!("refs/heads/{branch}");
+    gix::refs::FullName::try_from(gix::bstr::BString::from(reference.as_str()))
+        .map_err(|_| invalid())?;
+    Ok(reference)
+}
+
+fn destination_base(
+    repo: &gix::Repository,
+    branch: &str,
+    target: &str,
+    explicit: Option<&str>,
+) -> Result<(gix::ObjectId, &'static str)> {
+    if target == branch {
+        return base_commit(repo, branch, explicit);
+    }
+    branch_ref(target)?;
+    let id = explicit.ok_or(ToolError::InvalidParams(
+        "Supply the full remote tip as base_commit when target_branch differs from the local branch",
+    ))?;
+    Ok((parse_base(id)?, "explicit_target_tip"))
 }
 
 fn open_checkout(roots: &[PathBuf], directory: &Path) -> Result<gix::Repository> {

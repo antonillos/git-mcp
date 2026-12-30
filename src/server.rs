@@ -208,7 +208,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check signatures and compute a SHA-256 tree fingerprint for the current branch before pushing to origin. Uses the local tracking ref or an explicit base for a new branch.",
+        description = "Check outgoing signatures and fingerprint the committed tree before pushing to origin. For a different target_branch supply its exact remote tip as base_commit.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -516,7 +516,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Push a verified signed HEAD to the same branch on the expected GitHub origin.",
+        description = "Push a verified signed HEAD to the expected GitHub origin. An optional different target_branch must already exist and permit a fast-forward update.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

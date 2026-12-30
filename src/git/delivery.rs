@@ -64,7 +64,10 @@ pub struct Push {
     /// Exact owner/repo expected in the single origin push URL after SSH host resolution.
     repository: String,
     login: String,
+    /// Checked-out local branch containing the reviewed commit.
     branch: String,
+    /// Existing remote branch to update when it differs from the local branch.
+    target_branch: Option<String>,
     commit: String,
     /// Run delivery preflight and report the planned update without invoking git push.
     #[serde(default)]
@@ -496,14 +499,57 @@ async fn verify_target(repo: &Repo, input: &Push) -> Result<()> {
 pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
     verify_target(&repo, &input).await?;
+    let target = input.target_branch.as_deref().unwrap_or(&input.branch);
+    let reference = super::pre_push::branch_ref(target)?;
     let url = push_destination(&repo, &input).await?;
-    let plan = json!({"branch":input.branch,"expected_remote_oid":null,"action":"push"});
+    let expected_oid = target_tip(&repo, &input, &url, target, &reference).await?;
+    let plan = json!({"branch":target,"expected_remote_oid":expected_oid,"action":"push"});
     let mut result = json!({"commit":input.commit,"branch":input.branch,"remote":"origin","dry_run":input.dry_run,"preflight":plan});
     if input.dry_run {
         return Ok(result);
     }
-    send_and_confirm(&repo, &input, &url, &mut result).await?;
+    send_and_confirm(&repo, &input, &url, &reference, &mut result).await?;
     Ok(result)
+}
+
+async fn target_tip(
+    repo: &Repo,
+    input: &Push,
+    url: &str,
+    target: &str,
+    reference: &str,
+) -> Result<Option<String>> {
+    if target == input.branch {
+        return Ok(None);
+    }
+    let oid = remote_oid(repo, url, reference)
+        .await?
+        .ok_or(ToolError::InvalidParams(
+            "The target branch must already exist on origin",
+        ))?;
+    require_fast_forward(repo, &oid, &input.commit).await?;
+    Ok(Some(oid))
+}
+
+async fn require_fast_forward(repo: &Repo, remote: &str, commit: &str) -> Result<()> {
+    let mut cmd = git(repo);
+    let (success, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        capture(cmd.env("GIT_NO_REPLACE_OBJECTS", "1").args([
+            "merge-base",
+            "--is-ancestor",
+            remote,
+            commit,
+        ])),
+    )
+    .await
+    .map_err(|_| ToolError::Timeout("Checking target ancestry timed out"))??;
+    if !success {
+        return Err(ToolError::InvalidParams(
+            "The target tip must be available locally and be an ancestor of the reviewed commit",
+        ));
+    }
+    Ok(())
 }
 
 async fn push_destination(repo: &Repo, input: &Push) -> Result<String> {
@@ -514,17 +560,23 @@ async fn push_destination(repo: &Repo, input: &Push) -> Result<String> {
     Ok(url)
 }
 
-async fn send_and_confirm(repo: &Repo, input: &Push, url: &str, result: &mut Value) -> Result<()> {
-    push_ref(repo, input).await?;
+async fn send_and_confirm(
+    repo: &Repo,
+    input: &Push,
+    url: &str,
+    reference: &str,
+    result: &mut Value,
+) -> Result<()> {
+    push_ref(repo, &input.commit, reference).await?;
     if input.verify_remote {
-        confirm_push(repo, input, url).await?;
+        confirm_push(repo, &input.commit, url, reference).await?;
         result["remote_verified"] = json!(true);
     }
     Ok(())
 }
 
-async fn confirm_push(repo: &Repo, input: &Push, url: &str) -> Result<()> {
-    if matches!(remote_matches(repo, input, url).await, Ok(true)) {
+async fn confirm_push(repo: &Repo, commit: &str, url: &str, reference: &str) -> Result<()> {
+    if matches!(remote_oid(repo, url, reference).await, Ok(Some(oid)) if oid == commit) {
         return Ok(());
     }
     Err(ToolError::GitError(
@@ -562,11 +614,6 @@ async fn validate_remote_ref(repo: &Repo, reference: &str) -> Result<()> {
     }
     repo.read(&["check-ref-format", reference]).await?;
     Ok(())
-}
-
-async fn remote_matches(repo: &Repo, input: &Push, url: &str) -> Result<bool> {
-    let reference = format!("refs/heads/{}", input.branch);
-    Ok(remote_oid(repo, url, &reference).await?.as_ref() == Some(&input.commit))
 }
 
 async fn remote_oid(repo: &Repo, url: &str, reference: &str) -> Result<Option<String>> {
@@ -680,10 +727,11 @@ async fn worktree_branch(repo: &Repo, cmd: &mut Command, branch: Option<&str>) -
     Ok(())
 }
 
-async fn push_ref(repo: &Repo, input: &Push) -> Result<()> {
-    let spec = format!("{}:refs/heads/{}", input.commit, input.branch);
+async fn push_ref(repo: &Repo, commit: &str, reference: &str) -> Result<()> {
+    let spec = format!("{commit}:{reference}");
     run(
         git(repo)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_SSH_COMMAND", SSH)
             .env("GIT_SSH_VARIANT", "ssh")
             .args([

@@ -76,7 +76,14 @@ matching `repository`. Pass `repository` as `owner/repo` exactly as in the
 origin push URL.
 Compare its login to the expected account. Pass that account, repository,
 current branch and reviewed signed commit ID to git_push. Stop on mismatch.
-Use git_push `dry_run` to run the full preflight and report the planned update
-without pushing. Use the same checks and report structure as an actual push.
-Optionally set `verify_remote: true` to verify the remote ref after pushing. After errors, cancellation or an uncertain result inspect local and remote state before retrying; never retry a push blindly.
+For an authorized different destination, pass the checked-out local branch as
+`branch` and the existing remote branch as `target_branch`. Query the exact
+`refs/heads/<target>` with `git_ls_remote`, then pass the returned OID as
+`base_commit` with `target_branch` to `git_pre_push_check`. The commit must
+be available locally. Use `dry_run: true` on `git_push` to run delivery
+preflight without pushing. For a different destination, verify
+`preflight.branch` and compare `preflight.expected_remote_oid` with the
+checked `base_commit` before sending. If the tip changes, repeat the pre-push
+check against the new tip. Set `verify_remote: true` to confirm the exact
+destination ref after pushing. After errors, cancellation or an uncertain result inspect local and remote state before retrying; never retry a push blindly.
 For git_failed report the operation and exit code. Never log raw Git stderr.

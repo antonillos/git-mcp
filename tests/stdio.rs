@@ -163,6 +163,27 @@ fn pre_push_checks_linked_worktree_without_external_commands() {
         checked["commits"],
         json!([{"commit":checked["head"],"signature":"valid_trusted"}])
     );
+    git(
+        &linked,
+        &["update-ref", "refs/remotes/origin/review/topic", "HEAD"],
+    );
+    let mut targeted = args.clone();
+    targeted["target_branch"] = json!("review/topic");
+    client.reject("git_pre_push_check", targeted.clone());
+    targeted["base_commit"] = checked["base_commit"].clone();
+    let review = client.ok("git_pre_push_check", targeted.clone());
+    assert_eq!(review["branch"], "topic");
+    assert_eq!(review["target_branch"], "review/topic");
+    assert_eq!(review["base_source"], "explicit_target_tip");
+    assert_eq!(review["base_commit"], checked["base_commit"]);
+    assert_eq!(review["head"], checked["head"]);
+    assert_eq!(review["commits"], checked["commits"]);
+    assert_eq!(review["tree_sha256"], checked["tree_sha256"]);
+    for invalid in ["", "-option", "HEAD", "@{-1}", "topic:*"] {
+        targeted["target_branch"] = json!(invalid);
+        client.reject("git_pre_push_check", targeted.clone());
+    }
+
     let digest = checked["tree_sha256"].as_str().unwrap();
     assert_eq!(digest.len(), 64);
 
@@ -985,6 +1006,7 @@ esac
             .trim(),
         oid.as_str().unwrap()
     );
+    check_targeted_push(dir, &mut c, oid.as_str().unwrap());
     git(
         dir,
         &[
@@ -1008,6 +1030,87 @@ esac
         ],
     );
     c.reject("git_remote_info", remote);
+}
+
+fn check_targeted_push(dir: &Path, client: &mut Client, base: &str) {
+    fs::remove_file(dir.join(".git/block-verification")).unwrap();
+    git(
+        dir,
+        &[
+            "--git-dir=remote.git",
+            "update-ref",
+            "refs/heads/review/topic",
+            base,
+        ],
+    );
+    git(dir, &["checkout", "-b", "local-review"]);
+    git(
+        dir,
+        &["commit", "-S", "--allow-empty", "-m", "signed review"],
+    );
+    let state = client.ok("repo_inspect", json!({"directory":dir}));
+    let head = state["head"].as_str().unwrap();
+    git(
+        dir,
+        &["update-ref", "refs/remotes/origin/review/topic", head],
+    );
+
+    let mut push = json!({
+        "directory":dir,"commit":head,"branch":"local-review","target_branch":"review/topic",
+        "repository":"owner/demo","login":"owner","dry_run":true,"verify_remote":true
+    });
+    let preview = client.ok("git_push", push.clone());
+    assert_eq!(preview["branch"], "local-review");
+    assert_eq!(preview["preflight"]["branch"], "review/topic");
+    assert_eq!(preview["preflight"]["expected_remote_oid"], base);
+    let attempts = dir.join(".git/push-attempts");
+    let previous_attempts = fs::read_to_string(&attempts).unwrap();
+    let target_ref = dir.join("remote.git/refs/heads/review/topic");
+    assert_eq!(fs::read_to_string(&target_ref).unwrap().trim(), base);
+    for invalid in [
+        "",
+        "-option",
+        "HEAD",
+        "@{-1}",
+        "review/*",
+        "review/missing",
+        "review//topic",
+    ] {
+        let mut bad = push.clone();
+        bad["target_branch"] = json!(invalid);
+        client.reject("git_push", bad);
+    }
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), previous_attempts);
+
+    push["dry_run"] = json!(false);
+    let result = client.ok("git_push", push.clone());
+    assert_eq!(result["preflight"], preview["preflight"]);
+    assert_eq!(result["remote_verified"], true);
+    assert_eq!(fs::read_to_string(&target_ref).unwrap().trim(), head);
+    assert_eq!(
+        fs::read_to_string(dir.join("remote.git/refs/heads/main"))
+            .unwrap()
+            .trim(),
+        base
+    );
+    assert!(!dir.join("remote.git/refs/heads/local-review").exists());
+
+    // A stale local tracking ref must not hide a non-fast-forward live target.
+    git(dir, &["checkout", "main"]);
+    git(
+        dir,
+        &["update-ref", "refs/remotes/origin/review/topic", base],
+    );
+    push["branch"] = json!("main");
+    push["commit"] = json!(base);
+    client.reject("git_push", push.clone());
+    push["dry_run"] = json!(true);
+    client.reject("git_push", push);
+    assert_eq!(fs::read_to_string(&target_ref).unwrap().trim(), head);
+    assert_eq!(
+        fs::read_to_string(attempts).unwrap(),
+        format!("{previous_attempts}attempt\n")
+    );
 }
 
 #[test]

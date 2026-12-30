@@ -212,6 +212,12 @@ supply a full `base_commit` from the intended destination history. Use a
 fresh destination snapshot. The response identifies the checked HEAD,
 base and source of the base. This check is offline and read-only.
 
+To deliver to an existing branch with a different name, query
+`git_ls_remote` with its exact `refs/heads/<target>` reference and use the
+returned full OID as `base_commit` with `target_branch`. The check uses
+that tip as the base and returns `base_source: "explicit_target_tip"`
+and `target_branch`. The tip must already be available locally.
+
 Every commit reachable from HEAD and excluded by neither the base nor its
 ancestors gets a signature result. `ok` requires all outgoing signatures
 to match trusted keys and verify. Unsigned commits, untrusted keys,
@@ -289,7 +295,7 @@ obtain authorization before committing or publishing.
 | `git_remote_info` | `repository` | Check the effective origin push URL and return the authenticated SSH login. |
 | `git_ls_remote` | `repository`, `login`, `reference` | Query one exact branch or tag at the verified origin push URL. |
 | `git_worktree_add` | `path`, `commit`, optional `new_branch` | Create a detached worktree or a new branch at a full local commit ID. |
-| `git_push` | `repository`, `login`, `branch`, `commit` | Verify the signed HEAD and expected identity, then push its SHA to the same branch without force. |
+| `git_push` | `repository`, `login`, `branch`, `commit`, optional `target_branch` | Verify the signed HEAD and expected identity, then push its full OID to one branch without force. |
 
 Both new tools require `--allow-write`. For example, call `git_ls_remote`
 with `directory`, `repository`, `login` and `"reference": "refs/heads/main"`.
@@ -311,7 +317,18 @@ aliases in the URL and custom Git SSH commands are unsupported. Configure
 signing and verification first, including an allowed signers file for SSH
 signatures. Delivery honors Git hooks and user configuration. Trust both
 before enabling it. A failed verification can leave a local commit.
-Optionally set `verify_remote: true` on `git_push` to verify the remote ref after pushing. After a timeout (60 seconds per delivery command, 15 for remote checks), cancellation or uncertain result, inspect local and remote state before retrying; never retry a push blindly.
+Always pass the checked-out local branch as `branch`. The destination defaults
+to that branch. Use `target_branch` only for an authorized different remote
+branch. The different branch must exist during preflight and its live tip must
+be an ancestor of the reviewed commit. The tool queries the origin push URL
+directly and does not fetch objects. Use `dry_run: true` and compare
+`preflight.branch` and `preflight.expected_remote_oid` with the destination
+and `base_commit` used for `git_pre_push_check` before sending. If the tip
+changes, repeat the pre-push check against the new tip. A normal push can
+recreate a branch deleted between preflight and delivery. A server rule that
+blocks branch creation can enforce existence through the update.
+
+Optionally set `verify_remote: true` on `git_push` to verify the exact destination ref after pushing. After a timeout (60 seconds per delivery command, 15 for remote checks), cancellation or uncertain result, inspect local and remote state before retrying; never retry a push blindly.
 
 ## Trust boundary
 
