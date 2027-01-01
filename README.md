@@ -94,6 +94,8 @@ access. Restart the client after editing its configuration.
 | `repo_inspect` | Check the branch, HEAD, status and optional diff stats. |
 | `repo_diff` | Compare tracked files with stat, patch, manifest or triage hunks. |
 | `repo_snapshot`, `repo_validate_snapshot` | Capture and validate checkout state. |
+| `git_prepare_delivery` | Validate supplied snapshots and report a complete local delivery manifest. |
+| `runtime_identity` | Report the binary version, build revision, bundled skill fingerprint and capabilities version. |
 | `repo_untracked` | Page through untracked, non-ignored paths. |
 | `repo_log`, `repo_show`, `repo_blame`, `repo_worktrees` | Inspect bounded history and worktree inventory. |
 | `git_diff_check` | Find whitespace errors and leftover conflict markers. |
@@ -196,6 +198,36 @@ including source lines that are discarded. The result contains `clean`,
 `truncated` and `diagnostics` with Git-formatted `path`, one-based `line`
 and `message`. Narrow paths if truncated, even if diagnostics is empty.
 
+### Prepare delivery
+
+`git_prepare_delivery` takes `directory`, a full `expected_snapshot`, a
+single-line `subject` of up to 69 characters and the expected `repository`
+as `owner/repo`. Pass up to eight `review_snapshots` as objects containing a
+`snapshot` token and its original optional `scope` and `paths`. The tool
+validates each provided token and revalidates the full token after preparing
+the manifest. Validation confirms checkout state and scope. Review completion
+and authorization still require the caller's independent evidence.
+
+The reply contains staged, unstaged and non-ignored untracked rows with
+`[path,status,old_mode,new_mode,old_oid,new_oid]` columns. Untracked rows
+include the raw Git blob OID and mode. Raw worktree OIDs can differ from
+filtered index blobs. Use optional `paths` and `exclude_paths` for literal file
+or directory scopes. The reply lists selected paths and exclusions, and
+diagnoses excluded staged entries and conflicts. The whole manifest remains
+visible. Oversized plans fail as a whole. Snapshot limits also apply.
+
+The checkout fields identify HEAD and the proposed commit parents, including
+recorded `MERGE_HEAD` parents. Snapshots bind recorded merge parents to review
+state. Optional `target_branch` supplies the exact destination branch. The
+reply diagnoses detached HEAD and reports the intended destination with
+`verified: false`. Use the live remote checks before an authorized push. The
+tool is read-only and always reports `authorized: false`.
+
+`runtime_identity` returns the `runtimeIdentity` object with
+`version`, `revision`, `skillsFingerprint` and `capabilitiesVersion`.
+`revision` identifies build-time HEAD when available. `skillsFingerprint`
+is lowercase SHA-256 hex of the exact bundled skill bytes.
+
 ### Check before pushing
 
 Add `--pre-push-signer /absolute/path/signing-key.pub` to the server's
@@ -216,7 +248,10 @@ To deliver to an existing branch with a different name, query
 `git_ls_remote` with its exact `refs/heads/<target>` reference and use the
 returned full OID as `base_commit` with `target_branch`. The check uses
 that tip as the base and returns `base_source: "explicit_target_tip"`
-and `target_branch`. The tip must already be available locally.
+and `target_branch`. The tip must already be available locally. For detached
+HEAD also pass the exact reviewed `commit`. Detached preflight requires
+the explicit local base to be an ancestor of that commit and checks HEAD's
+signature even when the outgoing set is empty.
 
 Every commit reachable from HEAD and excluded by neither the base nor its
 ancestors gets a signature result. `ok` requires all outgoing signatures
@@ -295,7 +330,7 @@ obtain authorization before committing or publishing.
 | `git_remote_info` | `repository` | Check the effective origin push URL and return the authenticated SSH login. |
 | `git_ls_remote` | `repository`, `login`, `reference` | Query one exact branch or tag at the verified origin push URL. |
 | `git_worktree_add` | `path`, `commit`, optional `new_branch` | Create a detached worktree or a new branch at a full local commit ID. |
-| `git_push` | `repository`, `login`, `branch`, `commit`, optional `target_branch` | Verify the signed HEAD and expected identity, then push its full OID to one branch without force. |
+| `git_push` | `repository`, `login`, `commit`, `branch` for attached HEAD or `target_branch` and `expected_remote_oid` for detached HEAD | Verify the signed HEAD and expected identity, then push its full OID to one branch. |
 
 Both new tools require `--allow-write`. For example, call `git_ls_remote`
 with `directory`, `repository`, `login` and `"reference": "refs/heads/main"`.
@@ -312,21 +347,24 @@ branch name. Existing paths and branches are never overwritten.
 
 Use `owner/repo` for `repository`. Only one effective origin destination
 matching `git@github.com:owner/repo.git` is supported. SSH uses batch mode,
-strict host key checking and the user's SSH configuration. HTTPS, host
-aliases in the URL and custom Git SSH commands are unsupported. Configure
+strict host key checking and the user's SSH configuration. SSH aliases must
+resolve to GitHub. HTTPS and custom Git SSH commands are unsupported. Configure
 signing and verification first, including an allowed signers file for SSH
 signatures. Delivery honors Git hooks and user configuration. Trust both
 before enabling it. A failed verification can leave a local commit.
-Always pass the checked-out local branch as `branch`. The destination defaults
-to that branch. Use `target_branch` only for an authorized different remote
-branch. The different branch must exist during preflight and its live tip must
-be an ancestor of the reviewed commit. The tool queries the origin push URL
-directly and does not fetch objects. Use `dry_run: true` and compare
+For attached HEAD, pass the checked-out local branch as `branch`. The
+destination defaults to that branch. Use `target_branch` for an authorized
+different remote branch. For detached HEAD omit `branch`, and pass
+`target_branch` and the checked `base_commit` as `expected_remote_oid`.
+Both targeted paths require the branch to exist and its live tip to be an
+ancestor of the reviewed commit. After independently proving ancestry, the
+tool uses a lease tied to the exact ref and observed tip. The compare-and-swap
+rejects concurrent branch deletion or replacement and permits only the
+proven fast-forward update. The tool queries the origin push URL directly.
+Use `dry_run: true` to check the plan without invoking Git push. Compare
 `preflight.branch` and `preflight.expected_remote_oid` with the destination
-and `base_commit` used for `git_pre_push_check` before sending. If the tip
-changes, repeat the pre-push check against the new tip. A normal push can
-recreate a branch deleted between preflight and delivery. A server rule that
-blocks branch creation can enforce existence through the update.
+used for `git_pre_push_check`. If the tip changes, repeat the pre-push check
+against the new tip.
 
 Optionally set `verify_remote: true` on `git_push` to verify the exact destination ref after pushing. After a timeout (60 seconds per delivery command, 15 for remote checks), cancellation or uncertain result, inspect local and remote state before retrying; never retry a push blindly.
 

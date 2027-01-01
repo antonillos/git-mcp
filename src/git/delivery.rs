@@ -64,10 +64,12 @@ pub struct Push {
     /// Exact owner/repo expected in the single origin push URL after SSH host resolution.
     repository: String,
     login: String,
-    /// Checked-out local branch containing the reviewed commit.
-    branch: String,
+    /// Checked-out local branch containing the reviewed commit. Omit only for detached HEAD.
+    branch: Option<String>,
     /// Existing remote branch to update when it differs from the local branch.
     target_branch: Option<String>,
+    /// Exact destination tip from the pre-push check; required when HEAD is detached.
+    expected_remote_oid: Option<String>,
     commit: String,
     /// Run delivery preflight and report the planned update without invoking git push.
     #[serde(default)]
@@ -269,7 +271,9 @@ async fn verify(repo: &Repo, oid: &str) -> Result<()> {
         return Err(ToolError::InvalidParams("Expected a full commit ID"));
     }
     run(
-        git(repo).args(["verify-commit", "--", oid]),
+        git(repo)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(["verify-commit", "--", oid]),
         "Git signature verification timed out; check the signing verifier before retrying",
     )
     .await
@@ -314,7 +318,7 @@ async fn verified_head(repo: &Repo) -> Result<Value> {
     Ok(json!({"commit":oid,"verified":true}))
 }
 
-fn validate_repository(repository: &str) -> Result<()> {
+pub(super) fn validate_repository(repository: &str) -> Result<()> {
     let (owner, name) = repository
         .split_once('/')
         .ok_or(ToolError::InvalidParams("Expected owner/repo"))?;
@@ -489,18 +493,34 @@ pub async fn remote_info(roots: &Scope, input: Remote) -> Result<Value> {
 }
 
 async fn verify_target(repo: &Repo, input: &Push) -> Result<()> {
-    let branch = repo.read(&["symbolic-ref", "HEAD"]).await?;
-    if branch != format!("refs/heads/{}\n", input.branch) || head(repo).await? != input.commit {
-        return Err(ToolError::InvalidParams("Expected current branch and HEAD"));
+    let branch = snapshot::optional_metadata(repo, &["symbolic-ref", "-q", "HEAD"]).await?;
+    let expected = input
+        .branch
+        .as_deref()
+        .map(super::pre_push::branch_ref)
+        .transpose()?;
+    let expected = expected.map_or_else(Vec::new, |name| format!("{name}\n").into_bytes());
+    if branch != expected || head(repo).await? != input.commit {
+        return Err(ToolError::InvalidParams(
+            "Expected current branch or detached state and exact HEAD",
+        ));
     }
-    verify(repo, &input.commit).await
+    Ok(())
+}
+
+fn target_branch(input: &Push) -> Result<&str> {
+    input
+        .target_branch
+        .as_deref()
+        .or(input.branch.as_deref())
+        .ok_or(ToolError::InvalidParams(
+            "Detached HEAD requires an explicit target_branch",
+        ))
 }
 
 pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
     let repo = checkout(roots, &input.directory).await?;
-    verify_target(&repo, &input).await?;
-    let target = input.target_branch.as_deref().unwrap_or(&input.branch);
-    let reference = super::pre_push::branch_ref(target)?;
+    let (target, reference) = checked_push_ref(&repo, &input).await?;
     let url = push_destination(&repo, &input).await?;
     let expected_oid = target_tip(&repo, &input, &url, target, &reference).await?;
     let plan = json!({"branch":target,"expected_remote_oid":expected_oid,"action":"push"});
@@ -508,8 +528,33 @@ pub async fn push(roots: &Scope, input: Push) -> Result<Value> {
     if input.dry_run {
         return Ok(result);
     }
-    send_and_confirm(&repo, &input, &url, &reference, &mut result).await?;
+    send_and_confirm(
+        &repo,
+        &input,
+        &url,
+        &reference,
+        expected_oid.as_deref(),
+        &mut result,
+    )
+    .await?;
     Ok(result)
+}
+
+async fn checked_push_ref<'a>(repo: &Repo, input: &'a Push) -> Result<(&'a str, String)> {
+    verify_target(repo, input).await?;
+    verify(repo, &input.commit).await?;
+    let target = target_branch(input)?;
+    require_remote_expectation(input)?;
+    Ok((target, super::pre_push::branch_ref(target)?))
+}
+
+fn require_remote_expectation(input: &Push) -> Result<()> {
+    if input.branch.is_none() && input.expected_remote_oid.is_none() {
+        return Err(ToolError::InvalidParams(
+            "Detached HEAD requires expected_remote_oid from the pre-push check",
+        ));
+    }
+    Ok(())
 }
 
 async fn target_tip(
@@ -519,7 +564,7 @@ async fn target_tip(
     target: &str,
     reference: &str,
 ) -> Result<Option<String>> {
-    if target == input.branch {
+    if Some(target) == input.branch.as_deref() && input.expected_remote_oid.is_none() {
         return Ok(None);
     }
     let oid = remote_oid(repo, url, reference)
@@ -527,20 +572,29 @@ async fn target_tip(
         .ok_or(ToolError::InvalidParams(
             "The target branch must already exist on origin",
         ))?;
+    check_expected_remote(input.expected_remote_oid.as_deref(), &oid)?;
     require_fast_forward(repo, &oid, &input.commit).await?;
     Ok(Some(oid))
+}
+
+fn check_expected_remote(expected: Option<&str>, oid: &str) -> Result<()> {
+    if expected.is_some_and(|expected| expected != oid) {
+        return Err(ToolError::InvalidParams(
+            "The live destination tip differs from expected_remote_oid",
+        ));
+    }
+    Ok(())
 }
 
 async fn require_fast_forward(repo: &Repo, remote: &str, commit: &str) -> Result<()> {
     let mut cmd = git(repo);
     let (success, _) = tokio::time::timeout(
         Duration::from_secs(15),
-        capture(cmd.env("GIT_NO_REPLACE_OBJECTS", "1").args([
-            "merge-base",
-            "--is-ancestor",
-            remote,
-            commit,
-        ])),
+        capture(
+            cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_GRAFT_FILE", null_device())
+                .args(["merge-base", "--is-ancestor", remote, commit]),
+        ),
     )
     .await
     .map_err(|_| ToolError::Timeout("Checking target ancestry timed out"))??;
@@ -550,6 +604,10 @@ async fn require_fast_forward(repo: &Repo, remote: &str, commit: &str) -> Result
         ));
     }
     Ok(())
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
 async fn push_destination(repo: &Repo, input: &Push) -> Result<String> {
@@ -565,12 +623,26 @@ async fn send_and_confirm(
     input: &Push,
     url: &str,
     reference: &str,
+    expected_oid: Option<&str>,
     result: &mut Value,
 ) -> Result<()> {
-    push_ref(repo, &input.commit, reference).await?;
+    verify_target(repo, input).await?;
+    require_same_destination(repo, url).await?;
+    push_ref(repo, &input.commit, reference, expected_oid).await?;
     if input.verify_remote {
         confirm_push(repo, &input.commit, url, reference).await?;
         result["remote_verified"] = json!(true);
+    }
+    Ok(())
+}
+
+async fn require_same_destination(repo: &Repo, url: &str) -> Result<()> {
+    let (success, urls) =
+        capture(git(repo).args(["remote", "get-url", "--push", "--all", "origin"])).await?;
+    if single_origin(success, &urls)? != url {
+        return Err(ToolError::InvalidParams(
+            "Origin changed during push preflight",
+        ));
     }
     Ok(())
 }
@@ -727,26 +799,35 @@ async fn worktree_branch(repo: &Repo, cmd: &mut Command, branch: Option<&str>) -
     Ok(())
 }
 
-async fn push_ref(repo: &Repo, commit: &str, reference: &str) -> Result<()> {
+async fn push_ref(
+    repo: &Repo,
+    commit: &str,
+    reference: &str,
+    expected_oid: Option<&str>,
+) -> Result<()> {
     let spec = format!("{commit}:{reference}");
+    let mut cmd = git(repo);
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", null_device())
+        .env("GIT_SSH_COMMAND", SSH)
+        .env("GIT_SSH_VARIANT", "ssh")
+        .args([
+            "-c",
+            "remote.origin.mirror=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.ssh.allow=always",
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+        ]);
+    // The independently proven fast-forward may proceed only from this exact live tip.
+    if let Some(oid) = expected_oid {
+        cmd.arg(format!("--force-with-lease={reference}:{oid}"));
+    }
     run(
-        git(repo)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_SSH_COMMAND", SSH)
-            .env("GIT_SSH_VARIANT", "ssh")
-            .args([
-                "-c",
-                "remote.origin.mirror=false",
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.ssh.allow=always",
-                "push",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                "origin",
-                &spec,
-            ]),
+        cmd.args(["origin", &spec]),
         "Git push timed out; query the remote branch with git_ls_remote before retrying",
     )
     .await

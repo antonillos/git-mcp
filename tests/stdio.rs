@@ -205,6 +205,21 @@ fn pre_push_checks_linked_worktree_without_external_commands() {
     assert_ne!(rejected["tree_sha256"], checked["tree_sha256"]);
     assert_eq!(rejected["commits"][0]["signature"], "unsigned");
     assert_eq!(rejected["commits"][1]["signature"], "valid_trusted");
+
+    git(&linked, &["restore", "--", "dir/a"]);
+    git(
+        &linked,
+        &["checkout", "--detach", checked["head"].as_str().unwrap()],
+    );
+    let mut detached = json!({"directory":linked,"target_branch":"review/topic","base_commit":checked["base_commit"]});
+    client.reject("git_pre_push_check", detached.clone());
+    detached["commit"] = checked["head"].clone();
+    let detached_check = client.ok("git_pre_push_check", detached.clone());
+    assert_eq!(detached_check["branch"], Value::Null);
+    assert_eq!(detached_check["ok"], true);
+    assert_eq!(detached_check["commits"], checked["commits"]);
+    detached["base_commit"] = rejected["head"].clone();
+    client.reject("git_pre_push_check", detached);
 }
 
 #[test]
@@ -241,7 +256,7 @@ fn inspect_and_compare() {
     let mut c = Client::new(dir);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     let untracked = tools
         .iter()
         .find(|t| t["name"] == "repo_untracked")
@@ -675,7 +690,7 @@ fn delivery_scope() {
     let mut c = Client::start(dir, true);
     let list = c.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 22);
     for name in ["git_ls_remote", "git_worktree_add"] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
@@ -807,7 +822,12 @@ case "$*" in
   *ProxyCommand*) touch evil-side-effect; exit 1 ;;
   *-G*other-alias*) echo 'hostname non-github.example' ;;
   *-G*) echo 'hostname github.com' ;;
-  *git-receive-pack*) echo attempt >> .git/push-attempts; exec git-receive-pack remote.git ;;
+  *git-receive-pack*)
+    echo attempt >> .git/push-attempts
+    if [ -f .git/delete-detached-target ]; then
+      git --git-dir=remote.git update-ref -d refs/heads/detached/topic || exit 1
+    fi
+    exec git-receive-pack remote.git ;;
   *git-upload-pack*) if [ -f .git/block-verification ]; then exit 1; fi; exec git-upload-pack remote.git ;;
   *) echo "Hi owner! You've successfully authenticated, but GitHub does not provide shell access." >&2; exit 1 ;;
 esac
@@ -1007,6 +1027,7 @@ esac
         oid.as_str().unwrap()
     );
     check_targeted_push(dir, &mut c, oid.as_str().unwrap());
+    check_detached_push(dir, &mut c, oid.as_str().unwrap());
     git(
         dir,
         &[
@@ -1111,6 +1132,188 @@ fn check_targeted_push(dir: &Path, client: &mut Client, base: &str) {
         fs::read_to_string(attempts).unwrap(),
         format!("{previous_attempts}attempt\n")
     );
+}
+
+fn check_detached_push(dir: &Path, client: &mut Client, base: &str) {
+    git(dir, &["checkout", "--detach", base]);
+    git(
+        dir,
+        &["commit", "-S", "--allow-empty", "-m", "signed detached"],
+    );
+    let state = client.ok("repo_inspect", json!({"directory":dir}));
+    let head = state["head"].as_str().unwrap();
+    let reference = "refs/heads/detached/topic";
+    let target_ref = dir.join("remote.git").join(reference);
+    let attempts = dir.join(".git/push-attempts");
+    let previous_attempts = fs::read_to_string(&attempts).unwrap();
+    let mut push = json!({
+        "directory":dir, "commit":head, "repository":"owner/demo", "login":"owner",
+        "expected_remote_oid":base, "dry_run":true, "verify_remote":true
+    });
+    client.reject("git_push", push.clone());
+    push["target_branch"] = json!("detached/topic");
+    client.reject("git_push", push.clone());
+    git(
+        dir,
+        &["--git-dir=remote.git", "update-ref", reference, base],
+    );
+    let mut missing_expected = push.clone();
+    missing_expected
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_remote_oid");
+    client.reject("git_push", missing_expected);
+    let preview = client.ok("git_push", push.clone());
+    assert_eq!(preview["branch"], Value::Null);
+    assert_eq!(preview["preflight"]["expected_remote_oid"], base);
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), previous_attempts);
+    let mut invalid = push.clone();
+    invalid["expected_remote_oid"] = json!(head);
+    client.reject("git_push", invalid);
+    let mut invalid = push.clone();
+    invalid["login"] = json!("other");
+    client.reject("git_push", invalid);
+    let mut invalid = push.clone();
+    invalid["commit"] = json!(base);
+    client.reject("git_push", invalid);
+
+    push["dry_run"] = json!(false);
+    let trigger = dir.join(".git/delete-detached-target");
+    fs::write(&trigger, "").unwrap();
+    client.reject("git_push", push.clone());
+    assert!(!target_ref.exists());
+    fs::remove_file(trigger).unwrap();
+    git(
+        dir,
+        &["--git-dir=remote.git", "update-ref", reference, base],
+    );
+    let result = client.ok("git_push", push.clone());
+    assert_eq!(result["remote_verified"], true);
+    assert_eq!(fs::read_to_string(target_ref).unwrap().trim(), head);
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        format!("{previous_attempts}attempt\nattempt\n")
+    );
+    assert_eq!(
+        client.ok("repo_inspect", json!({"directory":dir}))["head"],
+        head
+    );
+
+    git(dir, &["checkout", "--detach", base]);
+    push["commit"] = json!(base);
+    push["expected_remote_oid"] = json!(head);
+    client.reject("git_push", push);
+}
+
+#[test]
+fn prepare_delivery_validates_review_and_includes_raw_new_file_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    fs::write(dir.join("tracked"), "committed").unwrap();
+    git(dir, &["add", "tracked"]);
+    git(dir, &["commit", "-m", "base"]);
+    git(dir, &["checkout", "--detach"]);
+    fs::write(dir.join("tracked"), "indexed").unwrap();
+    git(dir, &["add", "tracked"]);
+    fs::write(dir.join("tracked"), "working").unwrap();
+    fs::write(dir.join("new"), "new contents").unwrap();
+    let mut client = Client::new(dir);
+    let identity = client.ok("runtime_identity", json!({}));
+    let identity = &identity["runtimeIdentity"];
+    assert_eq!(identity["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(identity["capabilitiesVersion"], 1);
+    assert_eq!(
+        identity["revision"],
+        json!(option_env!("GIT_MCP_BUILD_REVISION"))
+    );
+    assert_eq!(identity["skillsFingerprint"].as_str().unwrap().len(), 64);
+    let scoped = client.ok(
+        "repo_snapshot",
+        json!({"directory":dir,"scope":"all","paths":["new"]}),
+    );
+    let snapshot = client.ok("repo_snapshot", json!({"directory":dir}));
+    let args = json!({
+        "directory":dir,"expected_snapshot":snapshot["snapshot"],"paths":["new"],
+        "review_snapshots":[{"snapshot":scoped["snapshot"],"paths":["new"]}],
+        "exclude_paths":["tracked"],"subject":"test: plan fixture",
+        "repository":"owner/demo","target_branch":"feature/main"
+    });
+    let index = fs::read(dir.join(".git/index")).unwrap();
+    let plan = client.ok("git_prepare_delivery", args.clone());
+    assert_eq!(plan, client.ok("git_prepare_delivery", args.clone()));
+    assert_eq!(plan["authorized"], false);
+    assert_eq!(plan["commit_parents"], json!([plan["head"]]));
+    assert_eq!(plan["branch"], Value::Null);
+    assert_eq!(plan["destination"]["target_branch"], "feature/main");
+    assert_eq!(plan["destination"]["verified"], false);
+    assert_eq!(plan["included_paths"], json!(["new"]));
+    assert_eq!(plan["exclusions"], json!(["tracked"]));
+    assert_eq!(plan["validated_review_snapshots"], 1);
+    assert_eq!(plan["manifest"]["staged"][0][0], "tracked");
+    assert_eq!(plan["manifest"]["unstaged"][0][0], "tracked");
+    let oid = Command::new("git")
+        .current_dir(dir)
+        .args(["hash-object", "new"])
+        .output()
+        .unwrap();
+    assert!(oid.status.success());
+    assert_eq!(
+        plan["manifest"]["untracked"],
+        json!([[
+            "new",
+            "A",
+            "000000",
+            "100644",
+            null,
+            String::from_utf8_lossy(&oid.stdout).trim()
+        ]])
+    );
+    assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index);
+    fs::write(dir.join("new"), "different").unwrap();
+    client.reject("git_prepare_delivery", args.clone());
+    let refreshed = client.ok("repo_snapshot", json!({"directory":dir}));
+    let mut stale_review = args;
+    stale_review["expected_snapshot"] = refreshed["snapshot"].clone();
+    client.reject("git_prepare_delivery", stale_review);
+}
+
+#[test]
+fn prepare_delivery_reports_recorded_octopus_merge_parents_in_linked_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["commit", "--allow-empty", "-m", "root"]);
+    let mut client = Client::new(dir);
+    let root = client.ok("repo_inspect", json!({"directory":dir}))["head"].clone();
+    git(dir, &["worktree", "add", "-b", "integration", "linked"]);
+    let linked = dir.join("linked");
+    let mut parents = Vec::new();
+    for branch in ["alpha", "beta", "gamma"] {
+        git(dir, &["checkout", "-b", branch, root.as_str().unwrap()]);
+        fs::write(dir.join(branch), branch).unwrap();
+        git(dir, &["add", branch]);
+        git(dir, &["commit", "-m", branch]);
+        parents.push(client.ok("repo_inspect", json!({"directory":dir}))["head"].clone());
+    }
+    fs::write(linked.join("integration"), "integration").unwrap();
+    git(&linked, &["add", "integration"]);
+    git(&linked, &["commit", "-m", "integration"]);
+    parents.insert(
+        0,
+        client.ok("repo_inspect", json!({"directory":linked}))["head"].clone(),
+    );
+    git(&linked, &["merge", "--no-commit", "alpha", "beta", "gamma"]);
+    let snapshot = client.ok("repo_snapshot", json!({"directory":linked}));
+    let args = json!({
+        "directory":linked,"expected_snapshot":snapshot["snapshot"],
+        "subject":"merge: integrate fixture","repository":"owner/demo"
+    });
+    let plan = client.ok("git_prepare_delivery", args.clone());
+    assert_eq!(plan["commit_parents"], json!(parents));
+    let merge_head = dir.join(".git/worktrees/linked/MERGE_HEAD");
+    fs::write(merge_head, format!("{}\n", root.as_str().unwrap())).unwrap();
+    client.reject("git_prepare_delivery", args);
 }
 
 #[test]

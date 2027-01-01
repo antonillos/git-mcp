@@ -18,6 +18,8 @@ pub struct Request {
     base_commit: Option<String>,
     /// Existing remote branch to check when it differs from the local branch.
     target_branch: Option<String>,
+    /// Exact reviewed HEAD OID; required when HEAD is detached.
+    commit: Option<String>,
 }
 
 fn unreadable() -> ToolError {
@@ -27,14 +29,10 @@ fn unreadable() -> ToolError {
 pub fn check(roots: &[PathBuf], keys: &[PublicKey], input: Request) -> Result<Value> {
     let repo = open_checkout(roots, &input.directory)?;
     let (branch, head) = current_commit(&repo)?;
-    let target = input.target_branch.as_deref().unwrap_or(&branch);
-    let (base, source) = destination_base(&repo, &branch, target, input.base_commit.as_deref())?;
-    repo.find_commit(base).map_err(|_| unreadable())?;
-    let commits = outgoing(&repo, head.id, base, keys)?;
+    let (target, base, source) = checked_range(&repo, &input, branch.as_deref(), &head)?;
+    let (commits, fast_forward) = outgoing(&repo, head.id, base, keys)?;
     let tree_sha256 = fingerprint(&head)?;
-    let ok = commits
-        .iter()
-        .all(|commit| commit["signature"] == "valid_trusted");
+    let ok = all_trusted(&commits, branch.is_none(), fast_forward, &head, keys)?;
 
     let mut result = json!({
         "ok": ok,
@@ -47,10 +45,78 @@ pub fn check(roots: &[PathBuf], keys: &[PublicKey], input: Request) -> Result<Va
         "tree_hash_format": "git-mcp-tree-sha256-v1",
         "commits": commits,
     });
-    if target != branch {
+    if Some(target) != branch.as_deref() {
         result["target_branch"] = json!(target);
     }
     Ok(result)
+}
+
+fn checked_range<'a>(
+    repo: &gix::Repository,
+    input: &'a Request,
+    branch: Option<&'a str>,
+    head: &gix::Commit<'_>,
+) -> Result<(&'a str, gix::ObjectId, &'static str)> {
+    require_expected_head(input, head, branch.is_none())?;
+    let range = push_base(repo, input, branch)?;
+    repo.find_commit(range.1).map_err(|_| unreadable())?;
+    Ok(range)
+}
+
+fn all_trusted(
+    commits: &[Value],
+    detached: bool,
+    fast_forward: bool,
+    head: &gix::Commit<'_>,
+    keys: &[PublicKey],
+) -> Result<bool> {
+    Ok(commits
+        .iter()
+        .all(|commit| commit["signature"] == "valid_trusted")
+        && detached_ready(detached, fast_forward, head, keys)?)
+}
+
+fn require_expected_head(input: &Request, head: &gix::Commit<'_>, detached: bool) -> Result<()> {
+    match input.commit.as_deref() {
+        Some(oid) if parse_base(oid).is_ok_and(|oid| oid == head.id) => Ok(()),
+        None if !detached => Ok(()),
+        _ => Err(ToolError::InvalidParams(
+            "Supply the exact reviewed HEAD as commit",
+        )),
+    }
+}
+
+fn push_base<'a>(
+    repo: &gix::Repository,
+    input: &'a Request,
+    branch: Option<&'a str>,
+) -> Result<(&'a str, gix::ObjectId, &'static str)> {
+    let target = input
+        .target_branch
+        .as_deref()
+        .or(branch)
+        .ok_or(ToolError::InvalidParams(
+            "Detached HEAD requires an explicit target_branch",
+        ))?;
+    let (base, source) = destination_base(repo, branch, target, input.base_commit.as_deref())?;
+    Ok((target, base, source))
+}
+
+fn detached_ready(
+    detached: bool,
+    fast_forward: bool,
+    head: &gix::Commit<'_>,
+    keys: &[PublicKey],
+) -> Result<bool> {
+    if !detached {
+        return Ok(true);
+    }
+    if !fast_forward {
+        return Err(ToolError::InvalidParams(
+            "The destination tip must be an ancestor of HEAD",
+        ));
+    }
+    Ok(signature(head, keys)? == "valid_trusted")
 }
 
 pub(super) fn branch_ref(branch: &str) -> Result<String> {
@@ -66,12 +132,12 @@ pub(super) fn branch_ref(branch: &str) -> Result<String> {
 
 fn destination_base(
     repo: &gix::Repository,
-    branch: &str,
+    branch: Option<&str>,
     target: &str,
     explicit: Option<&str>,
 ) -> Result<(gix::ObjectId, &'static str)> {
-    if target == branch {
-        return base_commit(repo, branch, explicit);
+    if branch == Some(target) {
+        return base_commit(repo, target, explicit);
     }
     branch_ref(target)?;
     let id = explicit.ok_or(ToolError::InvalidParams(
@@ -98,20 +164,21 @@ fn open_checkout(roots: &[PathBuf], directory: &Path) -> Result<gix::Repository>
     Ok(repo)
 }
 
-fn current_commit(repo: &gix::Repository) -> Result<(String, gix::Commit<'_>)> {
+fn current_commit(repo: &gix::Repository) -> Result<(Option<String>, gix::Commit<'_>)> {
     let snapshot = repo.head().map_err(|_| unreadable())?;
-    let branch = snapshot
-        .referent_name()
-        .ok_or(ToolError::InvalidCheckout("Expected an attached HEAD"))?;
-    let branch = std::str::from_utf8(branch.as_bstr()).map_err(|_| unreadable())?;
-    let branch = branch.strip_prefix("refs/heads/").ok_or_else(unreadable)?;
+    let branch = snapshot.referent_name().map(read_branch).transpose()?;
     let id = snapshot
         .id()
         .ok_or(ToolError::InvalidCheckout("Expected a commit at HEAD"))?;
-    Ok((
-        branch.to_owned(),
-        repo.find_commit(id).map_err(|_| unreadable())?,
-    ))
+    Ok((branch, repo.find_commit(id).map_err(|_| unreadable())?))
+}
+
+fn read_branch(branch: &gix::refs::FullNameRef) -> Result<String> {
+    let branch = std::str::from_utf8(branch.as_bstr()).map_err(|_| unreadable())?;
+    branch
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
+        .ok_or_else(unreadable)
 }
 
 fn base_commit(
@@ -149,22 +216,24 @@ fn outgoing(
     head: gix::ObjectId,
     base: gix::ObjectId,
     keys: &[PublicKey],
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, bool)> {
     let walk = repo
         .rev_walk([head])
         .with_hidden([base])
         .all()
         .map_err(|_| unreadable())?;
     let mut commits = Vec::new();
+    let mut fast_forward = head == base;
     for info in walk {
         if commits.len() == MAX_COMMITS {
             return Err(ToolError::InvalidParams("Outgoing commit limit exceeded"));
         }
         let id = info.map_err(|_| unreadable())?.id;
         let commit = repo.find_commit(id).map_err(|_| unreadable())?;
+        fast_forward |= commit.parent_ids().any(|parent| parent.detach() == base);
         commits.push(json!({"commit": id.to_string(), "signature": signature(&commit, keys)?}));
     }
-    Ok(commits)
+    Ok((commits, fast_forward))
 }
 
 fn signature(commit: &gix::Commit<'_>, keys: &[PublicKey]) -> Result<&'static str> {

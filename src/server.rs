@@ -1,5 +1,5 @@
 use crate::git::{self, Diff, Inspect};
-use crate::git::{delivery, history, pre_push, snapshot};
+use crate::git::{delivery, history, pre_push, prepare, snapshot};
 use clap::Parser;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::{
@@ -69,6 +69,50 @@ fn failure(error: git::ToolError) -> CallToolResult {
 
 #[tool_router]
 impl Server {
+    #[tool(
+        description = "Report the identity of this Git MCP runtime and its bundled skill.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn runtime_identity(&self) -> CallToolResult {
+        use sha2::{Digest, Sha256};
+        let skill = include_bytes!("../skills/git-mcp/SKILL.md");
+        let digest = gix::ObjectId::Sha256(Sha256::digest(skill).into());
+        CallToolResult::structured(serde_json::json!({"runtimeIdentity":{
+            "version":env!("CARGO_PKG_VERSION"),
+            "revision":option_env!("GIT_MCP_BUILD_REVISION"),
+            "skillsFingerprint":digest.to_string(),
+            "capabilitiesVersion":1,
+        }}))
+    }
+
+    #[tool(
+        description = "Prepare a bounded complete local delivery manifest and validate supplied snapshots. This is read-only and grants no authorization.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn git_prepare_delivery(
+        &self,
+        Parameters(Checked(input)): Parameters<Checked<prepare::Request>>,
+    ) -> CallToolResult {
+        let Some(input) = input else {
+            return failure(git::ToolError::InvalidParams(
+                "Invalid delivery preparation arguments",
+            ));
+        };
+        let _guard = self.lock.lock().await;
+        prepare::prepare(&self.roots, input)
+            .await
+            .map(CallToolResult::structured)
+            .unwrap_or_else(failure)
+    }
+
     #[tool(
         description = "Capture a deterministic fingerprint of HEAD, the index and working files. Scoped snapshots are review-only. For git_commit expected_snapshot capture a new scope all snapshot with no paths after staging and comparing the staged manifest. Tokens validate across processes; advisory manifests are process-local.",
         annotations(
@@ -208,7 +252,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check outgoing signatures and fingerprint the committed tree before pushing to origin. For a different target_branch supply its exact remote tip as base_commit.",
+        description = "Check outgoing signatures and fingerprint the committed tree. For a different target_branch supply its exact remote tip as base_commit. Detached HEAD additionally requires target_branch and exact commit.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -516,7 +560,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Push a verified signed HEAD to the expected GitHub origin. An optional different target_branch must already exist and permit a fast-forward update.",
+        description = "Push a verified signed HEAD to the expected GitHub origin. Detached HEAD requires exact commit and an explicit existing target_branch. A different target branch must permit a fast-forward update.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

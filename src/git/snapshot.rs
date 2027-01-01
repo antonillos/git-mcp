@@ -36,6 +36,25 @@ pub struct Validate {
     paths: Option<Vec<PathBuf>>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    snapshot: String,
+    scope: Option<Scope>,
+    paths: Option<Vec<PathBuf>>,
+}
+
+pub(super) async fn require_review(repo: &Repo, review: &Review) -> Result<()> {
+    let selection = Selection::new(review.scope, review.paths.clone())?;
+    check_selection_token(&review.snapshot, &selection)?;
+    if capture_selection(repo, &selection, true).await?.token != review.snapshot {
+        return Err(ToolError::InvalidParams(
+            "A supplied review snapshot changed",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Scope {
@@ -320,9 +339,10 @@ struct Metadata {
     cached: Vec<u8>,
     untracked: Vec<u8>,
     replacements: Vec<u8>,
+    merge_heads: Vec<u8>,
 }
 
-async fn optional_metadata(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) async fn optional_metadata(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(15), collect_optional(repo, args))
         .await
         .map_err(|_| ToolError::Timeout("Git snapshot metadata timed out; narrow snapshot paths or check repository responsiveness before retrying"))?
@@ -349,8 +369,22 @@ async fn metadata_bytes(repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) async fn merge_heads(repo: &Repo) -> Result<Vec<u8>> {
+    let dir = repo.read(&["rev-parse", "--absolute-git-dir"]).await?;
+    let dir = PathBuf::from(git_line(dir.as_bytes())?);
+    tokio::task::spawn_blocking(move || {
+        match worktree_entry(&dir, Path::new("MERGE_HEAD"), 4096)? {
+            Some(("100644" | "100755", bytes)) if !bytes.is_empty() => Ok(bytes),
+            None => Ok(Vec::new()),
+            _ => Err(ToolError::InvalidCheckout("Invalid MERGE_HEAD metadata")),
+        }
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
 async fn metadata(repo: &Repo) -> Result<Metadata> {
-    let (branch, head, index, cached, untracked, replacements) = tokio::try_join!(
+    let (branch, head, index, cached, untracked, replacements, merge_heads) = tokio::try_join!(
         optional_metadata(repo, &["symbolic-ref", "-q", "HEAD"]),
         optional_metadata(repo, &["rev-parse", "--verify", "-q", "HEAD"]),
         metadata_bytes(repo, &["ls-files", "-v", "--stage", "-z"]),
@@ -371,6 +405,7 @@ async fn metadata(repo: &Repo) -> Result<Metadata> {
         ),
         metadata_bytes(repo, &["ls-files", "--others", "--exclude-standard", "-z"]),
         replacement_refs(repo),
+        merge_heads(repo),
     )?;
     let tree = cached_head_tree(repo, &head, &branch, &replacements, &[]).await?;
     Ok(Metadata {
@@ -381,6 +416,7 @@ async fn metadata(repo: &Repo) -> Result<Metadata> {
         cached,
         untracked,
         replacements,
+        merge_heads,
     })
 }
 
@@ -543,7 +579,7 @@ async fn selection_metadata(repo: &Repo, selection: &Selection) -> Result<Metada
     }
     let paths = &selection.paths;
     let index_paths = paths.as_slice();
-    let (branch, head, index, cached, untracked, replacements) = tokio::try_join!(
+    let (branch, head, index, cached, untracked, replacements, merge_heads) = tokio::try_join!(
         optional_metadata(repo, &["symbolic-ref", "-q", "HEAD"]),
         optional_metadata(repo, &["rev-parse", "--verify", "-q", "HEAD"]),
         scoped_bytes(
@@ -569,6 +605,7 @@ async fn selection_metadata(repo: &Repo, selection: &Selection) -> Result<Metada
         ),
         scoped_untracked(repo, selection),
         replacement_refs(repo),
+        merge_heads(repo),
     )?;
     let tree = cached_head_tree(repo, &head, &branch, &replacements, paths).await?;
     Ok(Metadata {
@@ -579,6 +616,7 @@ async fn selection_metadata(repo: &Repo, selection: &Selection) -> Result<Metada
         cached,
         untracked,
         replacements,
+        merge_heads,
     })
 }
 
@@ -787,6 +825,10 @@ fn selection_hash(root: &Path, data: &Metadata, selection: &Selection) -> Sha256
     framed(&mut hash, &data.head);
     framed(&mut hash, &data.branch);
     framed(&mut hash, &data.cached);
+    if !data.merge_heads.is_empty() {
+        framed(&mut hash, b"merge-heads");
+        framed(&mut hash, &data.merge_heads);
+    }
     if selection.scope == Scope::Staged {
         framed(&mut hash, &data.index);
     }
@@ -817,17 +859,25 @@ fn build_selection(
 }
 
 pub(super) fn worktree_blob(root: &Path, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
-    worktree_path(root, path, max_bytes)
+    Ok(worktree_entry(root, path, max_bytes)?.map(|(_, bytes)| bytes))
 }
 
 #[cfg(unix)]
-fn worktree_path(root: &Path, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+pub(super) fn worktree_entry(
+    root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<(&'static str, Vec<u8>)>> {
     check_path(path.to_str().ok_or_else(unavailable)?)?;
     worktree::blob(worktree::open_root(root)?, path, max_bytes)
 }
 
 #[cfg(not(unix))]
-fn worktree_path(_root: &Path, _path: &Path, _max_bytes: u64) -> Result<Option<Vec<u8>>> {
+pub(super) fn worktree_entry(
+    _root: &Path,
+    _path: &Path,
+    _max_bytes: u64,
+) -> Result<Option<(&'static str, Vec<u8>)>> {
     Err(ToolError::InternalError(
         "Checkout snapshots require Unix file access",
     ))
@@ -872,7 +922,11 @@ mod worktree {
         }
     }
 
-    pub(super) fn blob(dir: impl AsFd, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    pub(super) fn blob(
+        dir: impl AsFd,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<(&'static str, Vec<u8>)>> {
         visit_leaf(dir, path, |dir, name| blob_leaf(dir, name, max_bytes))
     }
 
@@ -884,17 +938,30 @@ mod worktree {
         }
     }
 
-    fn blob_leaf(dir: BorrowedFd<'_>, name: &OsStr, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    fn blob_leaf(
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        max_bytes: u64,
+    ) -> Result<Option<(&'static str, Vec<u8>)>> {
         let Some(stat) = stat_leaf(dir, name)? else {
             return Ok(None);
         };
-        let bytes = blob_bytes(dir, name, FileType::from_raw_mode(stat.st_mode), max_bytes)?;
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        let bytes = blob_bytes(dir, name, kind, max_bytes)?;
         if bytes.len() as u64 > max_bytes {
             return Err(ToolError::InvalidParams(
                 "Snapshot file exceeds content limit",
             ));
         }
-        Ok(Some(bytes))
+        Ok(Some((blob_mode(kind, stat.st_mode & 0o100 != 0), bytes)))
+    }
+
+    fn blob_mode(kind: FileType, executable: bool) -> &'static str {
+        match kind {
+            FileType::Symlink => "120000",
+            _ if executable => "100755",
+            _ => "100644",
+        }
     }
 
     fn blob_bytes(

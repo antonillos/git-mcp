@@ -3,6 +3,7 @@ mod diff_cache;
 mod diff_formats;
 pub mod history;
 pub mod pre_push;
+pub mod prepare;
 pub mod snapshot;
 pub mod untracked;
 

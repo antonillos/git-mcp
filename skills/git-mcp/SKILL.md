@@ -23,6 +23,16 @@ Use `format: "manifest"` for complete change identities: `columns` and `entries`
 
 Use `repo_snapshot` before review and `repo_validate_snapshot` after it with the same scope and paths. `token_only: true` omits inventory. Scope defaults to `all`; `staged` and 1–64 normalized literal relative file or directory `paths` can narrow review. Directory paths include descendants; omit paths for the whole checkout. The validation token is portable across server processes; advisory `changed_paths` depend on the same-process cache and may be absent or truncated. Scoped tokens are for review only, never for `since_snapshot` or `git_commit` `expected_snapshot`. Any change to staged, unstaged or untracked state invalidates affected review evidence. Validate a fresh full snapshot before staging. Stage only authorized reviewed scope, compare the complete staged manifest to reviewed evidence, accounting for filters, then capture a new `repo_snapshot` with `scope: "all"` and no `paths`, and pass it as `expected_snapshot` to `git_commit`. On older servers use equivalent complete patch and state checks. Snapshots grant no authorization.
 
+Use `git_prepare_delivery` to prepare a read-only plan from a full
+`expected_snapshot`, `subject`, `repository` and optional `target_branch`.
+Supply the original scope and paths for each optional `review_snapshots`
+entry and literal inclusion and exclusion scopes as `paths` and
+`exclude_paths`. Check the complete staged, unstaged and untracked manifest,
+recorded commit parents, exclusions and diagnostics. Validating supplied
+snapshots checks the checkout. The caller still owns content review and
+authorization. Use `runtime_identity` to check the installed binary and
+bundled skill versions.
+
 Use `repo_log`, `repo_show`, `repo_blame` and `repo_worktrees` for bounded history and worktree inspection. Log is limited to 100 commits; show and blame line ranges are at most 1000 lines, show files require UTF-8 and at most 4 MiB. Check truncation and paginate commit patches using `next_offset`. History is not worktree review.
 
 Use git_diff_check for whitespace and conflict markers. Check unstaged
@@ -75,7 +85,8 @@ via `ssh -G` to the effective host and requires exactly one GitHub origin
 matching `repository`. Pass `repository` as `owner/repo` exactly as in the
 origin push URL.
 Compare its login to the expected account. Pass that account, repository,
-current branch and reviewed signed commit ID to git_push. Stop on mismatch.
+current branch and reviewed signed commit ID to git_push for attached HEAD.
+Stop on mismatch.
 For an authorized different destination, pass the checked-out local branch as
 `branch` and the existing remote branch as `target_branch`. Query the exact
 `refs/heads/<target>` with `git_ls_remote`, then pass the returned OID as
@@ -85,5 +96,11 @@ preflight without pushing. For a different destination, verify
 `preflight.branch` and compare `preflight.expected_remote_oid` with the
 checked `base_commit` before sending. If the tip changes, repeat the pre-push
 check against the new tip. Set `verify_remote: true` to confirm the exact
-destination ref after pushing. After errors, cancellation or an uncertain result inspect local and remote state before retrying; never retry a push blindly.
+destination ref after pushing. For detached HEAD require an explicit existing
+`target_branch` and query its exact ref. Pass the reviewed `commit`, target
+branch and exact `base_commit` to `git_pre_push_check`. For `git_push`, omit
+`branch` and pass that base as `expected_remote_oid`. The server proves
+fast-forward ancestry and applies an exact-ref lease to reject a stale or
+deleted destination. After errors, cancellation or an uncertain result inspect
+local and remote state before retrying; never retry a push blindly.
 For git_failed report the operation and exit code. Never log raw Git stderr.
